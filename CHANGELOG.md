@@ -31,6 +31,7 @@ All notable changes to RustFS Operator are documented in this file. The format i
 
 ### Changed
 
+- Default mTLS readiness probes now use `rustfs health --ready --insecure --timeout 2` for distroless and standard image compatibility without external `curl`, while retaining `TENANT_MTLS_READINESS_PROBE=curl` and `TENANT_MTLS_READINESS_PROBE=tcp` overrides for older RustFS images.
 - The Operator Console uses the RustFS theme and navigation, with namespace and state filters, mobile tenant cards, and tenant-specific deletion confirmations. The tenant menu includes instructions for opening a cluster-internal Console from a local browser.
 
 ### Fixed
