@@ -54,6 +54,13 @@
             "type": "string"
           },
           "description": "Additional labels used by Grafana sidecars to discover dashboard ConfigMaps."
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Annotations applied to every dashboard ConfigMap."
         }
       }
     },

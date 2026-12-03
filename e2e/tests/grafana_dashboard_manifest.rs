@@ -87,6 +87,7 @@ fn helm_provisions_dashboards_by_default_and_honors_configuration() {
     let mut rendered_files = BTreeSet::new();
     let mut rendered_names = HashSet::new();
     for dashboard in default_dashboards {
+        assert!(dashboard["metadata"].get("annotations").is_none());
         assert_eq!(dashboard["metadata"]["namespace"], "rustfs-system");
         assert_eq!(dashboard["metadata"]["labels"]["grafana_dashboard"], "1");
 
@@ -131,6 +132,10 @@ fn helm_provisions_dashboards_by_default_and_honors_configuration() {
         "dashboard.namespace=monitoring",
         "--set-string",
         "dashboard.additionalLabels.team=storage",
+        "--set-string",
+        "dashboard.annotations.grafana_dashboard_folder=RustFS",
+        "--set-string",
+        r"dashboard.annotations.example\.com/revision=007",
     ])
     .expect("helm was available for the default render");
     let custom_documents = rendered_documents(custom_render, "custom dashboard render");
@@ -139,7 +144,20 @@ fn helm_provisions_dashboards_by_default_and_honors_configuration() {
     for dashboard in custom_dashboards {
         assert_eq!(dashboard["metadata"]["namespace"], "monitoring");
         assert_eq!(dashboard["metadata"]["labels"]["team"], "storage");
+        assert_eq!(
+            dashboard["metadata"]["annotations"]["grafana_dashboard_folder"],
+            "RustFS"
+        );
+        assert_eq!(
+            dashboard["metadata"]["annotations"]["example.com/revision"],
+            "007"
+        );
     }
+
+    let invalid_render = helm_template(&["--set", "dashboard.annotations.example=true"])
+        .expect("helm was available for the default render");
+    assert!(!invalid_render.status.success());
+    assert!(String::from_utf8_lossy(&invalid_render.stderr).contains("annotations"));
 }
 
 fn repository_root() -> PathBuf {

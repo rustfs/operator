@@ -30,6 +30,8 @@ dashboard:
   namespace: ""
   additionalLabels:
     grafana_dashboard: "1"
+  # Annotations applied to every dashboard ConfigMap.
+  annotations: {}
 
 # Operator deployment configuration
 operator:
