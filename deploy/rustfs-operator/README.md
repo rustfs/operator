@@ -158,6 +158,7 @@ The following table lists the configurable parameters of the RustFS Operator cha
 | `dashboard.enabled` | Publish the bundled RustFS Grafana dashboards as ConfigMaps | `true` |
 | `dashboard.namespace` | Dashboard ConfigMap namespace; empty uses the operator namespace | `""` |
 | `dashboard.additionalLabels` | Labels used by a Grafana sidecar to discover dashboard ConfigMaps | `{grafana_dashboard: "1"}` |
+| `dashboard.annotations` | Annotations applied to every dashboard ConfigMap | `{}` |
 
 The bundled dashboards require a Prometheus data source containing RustFS metrics.
 The default `grafana_dashboard: "1"` label matches the dashboard sidecar defaults
@@ -165,6 +166,17 @@ used by `kube-prometheus-stack`. When a Grafana sidecar only watches its own
 namespace, set `dashboard.namespace` to that namespace or configure the sidecar
 to search the Operator release namespace. The target namespace must already
 exist and the Helm installer must be authorized to create ConfigMaps there.
+
+To group the dashboards in a Grafana folder, use the annotation key configured
+in the Grafana chart's `sidecar.dashboards.folderAnnotation`. For example, if
+that key is `grafana_dashboard_folder` and the dashboard provider has
+`foldersFromFilesStructure` enabled, use these Operator chart values:
+
+```yaml
+dashboard:
+  annotations:
+    grafana_dashboard_folder: "RustFS"
+```
 
 Disable dashboard ConfigMaps when they are managed separately:
 

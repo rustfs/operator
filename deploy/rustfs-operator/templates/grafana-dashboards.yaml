@@ -17,6 +17,10 @@ metadata:
     {{- with $root.Values.dashboard.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- with $root.Values.dashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 data:
   {{ $filename }}: |-
 {{ $root.Files.Get $path | trimSuffix "\n" | nindent 4 }}

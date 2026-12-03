@@ -22,6 +22,10 @@ All notable changes to RustFS Operator are documented in this file. The format i
 
 ## [Unreleased]
 
+### Added
+
+- The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
+
 ## [0.0.9]
 
 ### Added
