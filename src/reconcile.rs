@@ -31,8 +31,10 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 mod phases;
+mod pod_disruption_budget;
 mod pool_lifecycle;
 mod provisioning;
+mod readiness;
 mod tls;
 
 const OUT_OF_SERVICE_TAINT_KEY: &str = "node.kubernetes.io/out-of-service";
@@ -113,7 +115,7 @@ pub async fn reconcile_rustfs(tenant: Arc<Tenant>, ctx: Arc<Context>) -> Result<
 
     let lifecycle_decisions = reconcile_pool_lifecycle(&ctx, &latest_tenant, &ns).await?;
 
-    let summary = reconcile_pool_statefulsets(
+    let mut summary = reconcile_pool_statefulsets(
         &ctx,
         &latest_tenant,
         &ns,
@@ -122,6 +124,14 @@ pub async fn reconcile_rustfs(tenant: Arc<Tenant>, ctx: Arc<Context>) -> Result<
         &removed_pool_cleanup,
     )
     .await?;
+    let budget_requeue = pod_disruption_budget::reconcile_pod_disruption_budgets(
+        &ctx,
+        &latest_tenant,
+        &ns,
+        summary.workloads_settled(),
+    )
+    .await?;
+    summary.set_pod_disruption_budget_requeue_after(budget_requeue);
     finalize_tenant_status(&ctx, &latest_tenant, summary, tls_plan, pod_cleanup_outcome).await
 }
 
@@ -962,6 +972,7 @@ pub fn error_policy(object: Arc<Tenant>, error: &Error, _ctx: Arc<Context>) -> A
             types::error::Error::ImmutableFieldModified { .. }
             | types::error::Error::InvalidTenantName { .. }
             | types::error::Error::InvalidAdditionalVolumeSpec { .. }
+            | types::error::Error::InvalidReadinessProbe { .. }
             | types::error::Error::KmsMigrationBlocked { .. }
             | types::error::Error::InvalidWorkloadSecurityProfile { .. }
             | types::error::Error::WorkloadSecurityIncompatible { .. }
@@ -1019,6 +1030,7 @@ fn reconcile_error_reason(error: &Error) -> &'static str {
             types::error::Error::InvalidAdditionalVolumeSpec { .. } => {
                 "InvalidAdditionalVolumeSpec"
             }
+            types::error::Error::InvalidReadinessProbe { .. } => "InvalidReadinessProbe",
             types::error::Error::ImmutableFieldModified { .. } => "ImmutableFieldModified",
             types::error::Error::PoolDeleteBlocked { .. } => "PoolDeleteBlocked",
             types::error::Error::KmsMigrationBlocked { .. } => "KmsMigrationBlocked",

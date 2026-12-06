@@ -641,8 +641,10 @@ Useful Tenant-level fields:
 | `createServiceAccountRbac` | Deprecated compatibility field; ignored. Manage any custom ServiceAccount RBAC explicitly. |
 | `priorityClassName` | Tenant-level priority class. |
 | `lifecycle` | Kubernetes container lifecycle hooks. |
+| `readinessProbe` | Optional readiness timing overrides for every RustFS Pool. |
 | `podManagementPolicy` | StatefulSet pod management policy. |
 | `podDeletionPolicyWhenNodeIsDown` | Node-down pod deletion behavior. |
+| `disablePodDisruptionBudget` | Set to `true` to stop creating per-pool PodDisruptionBudgets and delete the ones the operator created. |
 | `securityContext` | Pod SecurityContext overrides for all RustFS Pools. |
 | `containerSecurityContext` | RustFS container SecurityContext overrides for all Pools. |
 | `hostUsers` | Optional Pod `hostUsers`. `false` isolates the user namespace (`restricted-v3`). An OpenShift empty security-context pair also defaults this to `false`. |
@@ -767,6 +769,89 @@ Multi-pool Tenants cannot contain a single-node single-disk pool. The Operator r
 
 Force deletion can have data consistency implications. Use it only when the storage backend and operational procedure are designed for that failure mode. Force deletion requires the Node object to be deleted or marked with an effective `node.kubernetes.io/out-of-service` taint that the target Pod does not tolerate, so volume detach fencing is explicit. Before using force policies, confirm the node is powered off or otherwise isolated; deleting the Node object is treated as that operational assertion.
 
+#### Readiness probe timing
+
+Set `spec.readinessProbe` to configure the readiness probe on every RustFS
+container in the Tenant. Each field is optional; omitted fields use the defaults
+below.
+
+| Field | Default | Minimum | Meaning |
+| --- | --- | --- | --- |
+| `initialDelaySeconds` | `0` | `0` | Delay before readiness checks begin. |
+| `timeoutSeconds` | `5` | `1` | Time Kubernetes allows for each probe response. |
+| `periodSeconds` | `10` | `1` | Interval between readiness checks. |
+| `failureThreshold` | `3` | `1` | Consecutive failures required to mark the container unready. |
+| `successThreshold` | `1` | `1` | Consecutive successes required to become ready after a failure. |
+
+```yaml
+spec:
+  readinessProbe:
+    initialDelaySeconds: 0
+    timeoutSeconds: 5
+    periodSeconds: 10
+    failureThreshold: 3
+    successThreshold: 1
+```
+
+The Operator selects the probe handler from the Tenant TLS configuration.
+HTTP/HTTPS readiness probes use `/health/ready` on port `9000`. mTLS readiness
+uses the existing authenticated exec probe or configured TCP probe. The five
+timing fields apply to each readiness handler. The mTLS exec command retains
+its separate two-second curl timeout. Startup and liveness retain their existing
+HTTP or TCP handlers. Kubernetes stops routing Service traffic to a Pod when it
+becomes unready; a readiness failure alone does not restart its container.
+
+The five-second default gives distributed health checks more time to respond
+during a peer failure. It is the Kubernetes probe timeout, not an upper bound on
+the RustFS server's entire readiness handler. Choose timing values using measured
+probe durations during normal operation and node failures, alongside the required
+failure detection time. A successful readiness check reports the server's readiness
+decision; verify S3 reads and writes separately when testing availability.
+
+Apply the updated Tenant CRD before using these fields or upgrading the Operator,
+following [the upgrade instructions](#4-install-the-operator). Helm does not
+upgrade an installed CRD from a chart's `crds/` directory.
+
+For existing Tenants that omit `readinessProbe`, upgrading changes the generated
+readiness timeout from Kubernetes' previous effective default of `1` second to
+`5` seconds. This changes the StatefulSet Pod template. When
+`spec.serviceAccountName` is omitted, the Operator enforces `RollingUpdate` with
+`rollingUpdate.partition: 0` as part of its default ServiceAccount token
+protection, so eligible Pods are replaced automatically. With an explicit custom
+ServiceAccount, the Operator preserves the existing StatefulSet update strategy:
+`RollingUpdate` updates eligible Pods, `rollingUpdate.partition` limits which
+ordinals are updated, and `OnDelete` applies the new template when Pods are
+manually replaced. Plan the update according to the cluster's available quorum.
+Set `spec.readinessProbe.timeoutSeconds: 1` explicitly if the deployment requires
+the previous timeout.
+
+Keep the desired settings in the Tenant resource. Reconciliation restores them
+after a manual StatefulSet probe change. Removing an override restores that
+field's default and can also change the Pod template.
+
+#### Pod disruption budgets
+
+The Operator creates one PodDisruptionBudget per pool, named after the pool StatefulSet and selecting the pool Pods. `minAvailable` is the pool's server count minus the number of servers that can be unavailable at once while every erasure set keeps write quorum for the `STANDARD` storage class. It is computed from the drive placement RustFS reports through the admin API:
+
+- an erasure set of `d` drives with standard parity `p` keeps write quorum while `d - p` drives are online, or `d - p + 1` when data and parity drives are equal;
+- a server that holds `k` drives of one set takes `k` drives down with it, so the set tolerates `floor(spare drives / k)` unavailable servers;
+- the smallest value across the pool's sets is used;
+- `p` is the standard parity RustFS reports. When pools resolve different parities, RustFS reports none and every set uses the automatic parity for its size, as RustFS does.
+
+Offline drives count against the allowance, because a Pod stays Ready while some of its drives are offline. When offline drives use up the allowance, `minAvailable` equals the server count and no Pod of the pool can be evicted until the drives are back. The Operator re-reads the layout every 60 seconds while drives are offline. If RustFS cannot report the layout, existing budgets are set to the server count in the same way.
+
+The budgets cover objects written with the `STANDARD` storage class at its current parity. Objects written with `REDUCED_REDUNDANCY` (EC:1 by default) or with a lower standard parity before a configuration change can become unreadable while a drain keeps the pool at `minAvailable`.
+
+Pools that cannot lose a server without losing write quorum, such as single-server pools or two-server pools, get no PodDisruptionBudget. Budgets are created and updated only while every pool is rolled out, ready, and not decommissioning. A node drain stops when evicting the next Pod would go below `minAvailable`.
+
+The Operator only changes and deletes budgets that the Tenant owns. If a PodDisruptionBudget with the same name already exists without the Tenant as its owner, the Operator leaves it unchanged and records a `PodDisruptionBudgetConflict` warning event. Set `spec.disablePodDisruptionBudget: true` to delete the operator-created budgets.
+
+Upgrading an Operator release without PodDisruptionBudget support:
+
+1. Apply the [CRDs from the target release](../deploy/rustfs-operator/README.md#upgrading) so the API server accepts `spec.disablePodDisruptionBudget`.
+2. To keep managing budgets yourself, set `spec.disablePodDisruptionBudget: true` on those Tenants. To use Operator-managed budgets, remove your own PodDisruptionBudgets that select the same pool Pods. Kubernetes rejects evictions when more than one budget selects a Pod.
+3. Upgrade the chart to grant the ClusterRole its `policy/poddisruptionbudgets` permissions and start the new Operator.
+
 ### 7.5 TLS
 
 Tenant TLS is configured under `spec.tls`.
@@ -844,6 +929,13 @@ spec:
 The default certificate is projected to `rustfs_cert.pem` and `rustfs_key.pem` at `mountPath`, so RustFS can use it as the fallback certificate and for internode HTTPS. Each `hosts` value is projected as a RustFS SNI directory, for example `s3.example.com/rustfs_cert.pem` and `s3.example.com/rustfs_key.pem`.
 When `certificates` is set, omitted `includeGeneratedDnsNames` is treated as `true` only on the `default: true` certificate. Non-default entries include only `hosts` and `certManager.dnsNames` unless they explicitly set `includeGeneratedDnsNames: true`.
 When `enableInternodeHttps: true`, the default managed certificate must cover the RustFS peer DNS names used by the operator and `RUSTFS_VOLUMES`. Keep `includeGeneratedDnsNames` enabled, or list the required names explicitly in `hosts` or `certManager.dnsNames`. Clusters with a custom Kubernetes DNS domain should set the Helm chart `clusterDomain`; required names then use `.svc.<clusterDomain>`. External certificates must cover the headless Service FQDN (`<tenant>-hl.<namespace>.svc.<clusterDomain>`) and pod FQDNs; a wildcard such as `*.<tenant>-hl.<namespace>.svc.<clusterDomain>` covers the generated pod FQDNs.
+When `caTrust.clientCaSecretRef` is configured (mTLS enabled):
+- The operator sets `RUSTFS_SERVER_MTLS_ENABLE=true` on the RustFS container and uses `https://` for all peer URLs in `RUSTFS_VOLUMES`. Because RustFS serves both S3 API and internode RPC traffic on port `9000`, all TLS connections to `:9000` (both client-to-Pod and Pod-to-Pod) must present a client certificate trusted by `client_ca.crt`.
+- The default certificate's `tls.crt` and `tls.key` are projected to both `rustfs_cert.pem`/`rustfs_key.pem` and `client_cert.pem`/`client_key.pem` in `mountPath`, `clientCaSecretRef` is projected to `client_ca.crt`, and the operator uses the default certificate as its client identity for admin and STS calls.
+- When `manageCertificate: true` and `certManager.usages` is omitted, the operator requests `usages: ["server auth", "client auth"]` on the default `Certificate`, and verifies that the issued default certificate chains to `clientCaSecretRef` with client-authentication usage before reporting TLS Ready.
+- The readiness probe checks `https://127.0.0.1:9000/health/ready` using `curl` with `--cert` and `--key` by default, while liveness and startup probes use `tcpSocket` on port `9000`. For distroless container images that do not include `curl`, you can set `TENANT_MTLS_READINESS_PROBE=tcp` on the operator Deployment or in `spec.env` to fall back to `tcpSocket` on port `9000` (note that `tcpSocket` succeeds as soon as port `9000` accepts connections and does not wait for `/health/ready` read quorum, so Pods may be marked Ready or advance a StatefulSet rollout before read quorum is established; see [rustfs/rustfs#9256](https://github.com/rustfs/rustfs/issues/9256)).
+- Because `rustls` requires client trust anchors to have `basicConstraints: CA:TRUE`, use a `cert-manager` CA `Issuer` (backed by a certificate with `isCA: true`) rather than a direct leaf `selfSigned` `Issuer`.
+
 When `certificates` is set, configure process-wide trust with top-level `caTrust` or the `caTrust` on the `default: true` certificate. The legacy `certManager.caTrust` field is only used by the single-certificate form, and `certManager.caTrust` on non-default entries is rejected.
 
 ### 7.6 Logging
@@ -952,20 +1044,67 @@ spec:
 
 ### 7.8 Bootstrap Provisioning
 
-The operator can create RustFS policies, users, and buckets after the Tenant workload is ready. Configure:
+The operator can create RustFS policies, users, remote tiers, and buckets after the Tenant workload is ready. Configure:
 
 - `spec.credsSecret` for RustFS admin credentials.
 - `spec.policies` for canned policies sourced from ConfigMaps.
 - `spec.users` for regular users. Each user must have at least one direct policy mapping.
+- `spec.tiers` for remote storage tiers that bucket lifecycle transitions move data to.
 - `spec.buckets` for buckets, versioning, Object Lock and default retention, canned anonymous access (`Private`, `Download`, `Upload`, `Public`), or a custom bucket policy ConfigMap. Non-private `anonymous` values and `policy` are mutually exclusive. Explicit `anonymous: Private` without `policy` removes a bucket policy previously applied by the Operator; it reports a conflict instead of deleting an unowned live policy. For compatibility, legacy `Private` plus `policy` configurations keep the custom policy. When both fields are omitted, the Operator does not change a live bucket policy and retains its ownership record for a later explicit `Private` transition.
 
 Bucket versioning and Object Lock are declarative but conservative. `versioning: true` enables versioning. `versioning: false` keeps a never-versioned bucket unchanged or requests S3 `Suspended` after versioning has been enabled; omitting the field leaves versioning unmanaged unless Object Lock requires it. `objectLock: true` enables Object Lock after versioning is enabled. Object Lock cannot be disabled, and the Operator refuses `objectLock: false` or versioning suspension when the live bucket has Object Lock enabled. `objectLockConfiguration` manages the default retention rule: omit `state` for `Present`, specify `mode: Governance` or `Compliance` with `days`, or use `state: Absent` without `mode` and `days` to remove only the default rule. Omitting the entire field leaves a live default-retention rule unmanaged. The Operator adopts an identical live rule, but does not replace or remove a different rule unless its hash matches the last configuration recorded in status. Default retention applies to new object versions; it does not retroactively lock existing versions.
 
-Each bucket may also declare `lifecycle.state: Present` with one or more S3 lifecycle rules. The current schema supports expiration after a positive number of days and aborting incomplete multipart uploads after a positive number of days; every rule has a unique ID, an `Enabled` or `Disabled` status, and an explicit prefix filter (use `prefix: ""` for all objects). `lifecycle.state: Absent` requests deletion and cannot include rules. The Operator adopts an identical live configuration, but never replaces or deletes a different configuration without a matching ownership hash in `status.provisioning.buckets`. Omitting `lifecycle` performs no lifecycle API calls and leaves the live configuration untouched.
+Bucket default encryption is declared with `encryption`. `mode: SSE-S3` stores S3 `AES256` and requires an SSE-S3 key for RustFS: either `spec.encryption.enabled` on the Tenant, or `RUSTFS_SSE_S3_MASTER_KEY` in `spec.env`, a base64-encoded 32-byte key set by value or from a Secret key, which the Operator validates before applying the bucket default. `mode: SSE-KMS` stores `aws:kms`, requires `spec.encryption.enabled`, and uses `kmsKeyId` or, when it is omitted, the Tenant `spec.encryption.defaultKeyId`; changing either key re-applies an owned configuration. Default encryption applies to objects written after it is set; it does not re-encrypt existing objects. `state: Absent` without `mode` and `kmsKeyId` removes the configuration. The Operator adopts a matching live configuration, but never replaces or removes a different one unless its hash matches the configuration last recorded in `status.provisioning.buckets`. Omitting `encryption` performs no encryption API calls and leaves the live configuration untouched.
+
+Each bucket may also declare `lifecycle.state: Present` with one or more S3 lifecycle rules. The current schema supports expiration after a positive number of days, aborting incomplete multipart uploads after a positive number of days, `transition` of current versions after zero or more days, and `noncurrentVersionTransition` of noncurrent versions after zero or more days; every rule has a unique ID, an `Enabled` or `Disabled` status, and an explicit prefix filter (use `prefix: ""` for all objects). `lifecycle.state: Absent` requests deletion and cannot include rules. The Operator adopts an identical live configuration, but never replaces or deletes a different configuration without a matching ownership hash in `status.provisioning.buckets`. Omitting `lifecycle` performs no lifecycle API calls and leaves the live configuration untouched.
+
+Transition actions move data to a remote tier. `storageClass` is a tier name: a tier declared in `spec.tiers`, or one registered in RustFS by other means (for example with `rc ilm tier add`). Tier names use only uppercase ASCII letters, digits, `_`, and `-`, and `STANDARD` and `REDUCED_REDUNDANCY` are reserved. Before applying a lifecycle with transition actions the Operator checks that every referenced tier exists; while one is missing, the bucket stays `Pending` with a message naming the tier and the Operator retries, so the tier can be registered after the rule is added. A referenced tier declared in `spec.tiers` must also be `Ready`: while it is pending the bucket stays `Pending`, and when it has failed, for example with `TierConflict`, the bucket fails with a message naming the tier.
+
+`spec.tiers` registers S3-compatible remote tiers (`type: S3`, `RustFS`, or `MinIO`). Tiers are reconciled before buckets, so a lifecycle rule can reference a tier declared in the same Tenant. Each tier sets the remote `endpoint` and `bucket`, an optional `prefix` and `region`, and `credsSecret`, a Secret in the Tenant namespace with `accesskey` and `secretkey`, each at least 8 characters. RustFS does not return a tier's secret key, so the Operator records the Secret's `resourceVersion` in `status.provisioning.tiers` and updates the tier credentials when the Secret changes, when `credsSecret` points to another Secret, or when the access key listed by RustFS differs from the Secret. RustFS cannot change the type, endpoint, bucket, prefix, or region of a registered tier: a live tier with the same name and different settings is reported as `TierConflict` and left untouched, while one with matching settings is adopted. RustFS refuses to register a tier whose remote prefix already holds objects; set `force: true` only when that prefix belongs to this Tenant, for example after a restore. Tiers removed from the spec are retained in RustFS.
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cold-tier
+  namespace: storage
+type: Opaque
+stringData:
+  accesskey: <remote access key>
+  secretkey: <remote secret key>
+---
+apiVersion: rustfs.com/v1alpha1
+kind: Tenant
+metadata:
+  name: rustfs-a
+  namespace: storage
+spec:
+  # credsSecret and pools as in the full example below
+  tiers:
+    - name: COLD
+      type: S3
+      endpoint: https://s3.example.com
+      bucket: rustfs-cold
+      prefix: rustfs-a/
+      credsSecret:
+        name: cold-tier
+  buckets:
+    - name: app-data
+      lifecycle:
+        state: Present
+        rules:
+          - id: to-cold
+            status: Enabled
+            filter:
+              prefix: ""
+            transition:
+              days: 7
+              storageClass: COLD
+```
 
 Transient Kubernetes and RustFS admin/S3 failures (timeouts, 429, 5xx, connection errors, TLS not ready) leave provisioning items `Pending` and requeue instead of marking the Tenant `Failed`. Permanent 4xx configuration errors still fail and wait for a spec or object change.
 
-ConfigMaps and user Secrets must live in the Tenant namespace. The Operator indexes references from Tenant specs, so creating or updating a referenced object enqueues every referencing Tenant without requiring or mutating labels or requiring write access to that object.
+ConfigMaps, user Secrets, and tier Secrets must live in the Tenant namespace. The Operator indexes references from Tenant specs, so creating or updating a referenced object enqueues every referencing Tenant without requiring or mutating labels or requiring write access to that object.
 
 Policy documents are parsed by RustFS. Use S3 ARN resource patterns such as `arn:aws:s3:::bucket` and `arn:aws:s3:::bucket/*`; for all buckets, use `arn:aws:s3:::*`. A bare `Resource: "*"` is not accepted by RustFS policy parsing.
 
@@ -1004,6 +1143,15 @@ stringData:
   accesskey: appuser01
   secretkey: appuser01secret
 ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rustfs-sse-s3
+  namespace: storage
+stringData:
+  # openssl rand -base64 32
+  master-key: REPLACE_WITH_BASE64_32_BYTE_KEY
+---
 apiVersion: rustfs.com/v1alpha1
 kind: Tenant
 metadata:
@@ -1017,6 +1165,12 @@ spec:
       servers: 1
       persistence:
         volumesPerServer: 4
+  env:
+    - name: RUSTFS_SSE_S3_MASTER_KEY
+      valueFrom:
+        secretKeyRef:
+          name: rustfs-sse-s3
+          key: master-key
   policies:
     - name: app-readwrite
       document:
@@ -1036,6 +1190,8 @@ spec:
       objectLockConfiguration:
         mode: Compliance
         days: 30
+      encryption:
+        mode: SSE-S3
       anonymous: Download
       lifecycle:
         state: Present

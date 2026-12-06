@@ -603,6 +603,7 @@ ConfigMap 更新投射到 Pod。需要让更新进入运行中的 Pod 时，请�
 | `lifecycle` | Kubernetes 容器 lifecycle hook。 |
 | `podManagementPolicy` | StatefulSet pod management policy。 |
 | `podDeletionPolicyWhenNodeIsDown` | 节点 NotReady/Unknown 时的 Pod 删除策略。 |
+| `disablePodDisruptionBudget` | 设为 `true` 时不再为各 Pool 创建 PodDisruptionBudget，并删除 Operator 已创建的 PodDisruptionBudget。 |
 | `securityContext` | 所有 RustFS Pool 的 Pod SecurityContext 覆盖。 |
 | `containerSecurityContext` | 所有 Pool 的 RustFS 容器 SecurityContext 覆盖。 |
 | `hostUsers` | 可选的 Pod `hostUsers`。`false` 会隔离用户命名空间（`restricted-v3`）。OpenShift 空 securityContext 对也会默认渲染为 `false`。 |
@@ -711,6 +712,29 @@ Operator 会自动管理以下环境变量：
 
 强制删除可能影响数据一致性。只有当存储后端和运维流程明确支持该故障处理方式时才应启用。强制删除要求 Node 对象已删除，或 Node 带有对目标 Pod 生效且未被该 Pod tolerate 的 `node.kubernetes.io/out-of-service` taint，确保 volume detach fencing 是显式的。启用 force 类策略前，必须先确认节点已经关机或被隔离；删除 Node 对象会被视为这一运维断言。
 
+#### Pod disruption budget
+
+Operator 为每个 Pool 创建一个 PodDisruptionBudget，名称与该 Pool 的 StatefulSet 相同，选择该 Pool 的 Pod。`minAvailable` 等于 Pool 的服务器数减去在所有纠删集对 `STANDARD` 存储类保持写仲裁的前提下可以同时不可用的服务器数，依据 RustFS admin API 报告的磁盘分布计算：
+
+- 一个有 `d` 块盘、标准校验盘数为 `p` 的纠删集，在线盘数不少于 `d - p` 时保持写仲裁；数据盘与校验盘数量相等时需要 `d - p + 1`；
+- 一台服务器持有该纠删集的 `k` 块盘时，它下线会带走 `k` 块盘，因此该纠删集可容忍 `floor(冗余盘数 / k)` 台服务器不可用；
+- 取 Pool 内所有纠删集中的最小值；
+- `p` 为 RustFS 报告的标准校验盘数。各 Pool 的校验盘数不同时 RustFS 不报告该值，此时与 RustFS 一样，每个纠删集按其大小使用自动校验盘数。
+
+离线磁盘会占用可中断余量，因为 Pod 在部分磁盘离线时仍保持 Ready。离线磁盘耗尽余量时，`minAvailable` 等于服务器数，在磁盘恢复之前该 Pool 的任何 Pod 都不能被驱逐。存在离线磁盘时，Operator 每 60 秒重新读取磁盘分布。RustFS 无法报告磁盘分布时，现有 PodDisruptionBudget 同样设为服务器数。
+
+PodDisruptionBudget 只保护以当前校验盘数写入的 `STANDARD` 存储类对象。以 `REDUCED_REDUNDANCY`（默认 EC:1）写入的对象，或在配置变更前以更低标准校验盘数写入的对象，在 drain 使 Pool 处于 `minAvailable` 时可能无法读取。
+
+无法在保持写仲裁的情况下失去一台服务器的 Pool（例如单服务器或双服务器 Pool）不会创建 PodDisruptionBudget。只有当所有 Pool 都完成滚动更新、全部就绪且没有进行退役时，才会创建或更新 PodDisruptionBudget。节点 drain 在驱逐下一个 Pod 会低于 `minAvailable` 时停止。
+
+Operator 只修改和删除属于该 Tenant 的 PodDisruptionBudget。如果已存在同名且不属于该 Tenant 的 PodDisruptionBudget，Operator 不会修改它，并记录 `PodDisruptionBudgetConflict` 警告事件。设置 `spec.disablePodDisruptionBudget: true` 会删除 Operator 创建的 PodDisruptionBudget。
+
+从不支持 PodDisruptionBudget 的 Operator 版本升级：
+
+1. 升级 chart，使 CRD 包含 `disablePodDisruptionBudget`，ClusterRole 包含 `policy/poddisruptionbudgets` 权限。
+2. 如需继续自行管理 PodDisruptionBudget，请在新 Operator 镜像启动前为这些 Tenant 设置 `spec.disablePodDisruptionBudget: true`。
+3. 否则请删除自行创建的、选择 Pool Pod 的 PodDisruptionBudget。Kubernetes 会拒绝驱逐被多个 PodDisruptionBudget 选中的 Pod，两者同时存在时 drain 无法驱逐该 Pool 的任何 Pod。
+
 ### 7.5 TLS
 
 Tenant TLS 通过 `spec.tls` 配置。
@@ -788,6 +812,13 @@ spec:
 默认条目会被投影到 `mountPath` 根目录下的 `rustfs_cert.pem` 和 `rustfs_key.pem`，供 RustFS 作为 fallback 证书和节点间 HTTPS 证书使用。每个 `hosts` 值会被投影为 RustFS SNI 子目录，例如 `s3.example.com/rustfs_cert.pem` 和 `s3.example.com/rustfs_key.pem`。
 配置了 `certificates` 时，省略 `includeGeneratedDnsNames` 只有在 `default: true` 证书条目中才按 `true` 处理。非默认条目只包含 `hosts` 和 `certManager.dnsNames`，除非显式设置 `includeGeneratedDnsNames: true`。
 当 `enableInternodeHttps: true` 时，默认托管证书必须覆盖 operator 和 `RUSTFS_VOLUMES` 实际使用的 RustFS peer DNS 名称。应保持 `includeGeneratedDnsNames` 启用，或在 `hosts` / `certManager.dnsNames` 中显式列出必需名称。使用自定义 Kubernetes DNS 域的集群应设置 Helm chart 的 `clusterDomain`；必需名称会使用 `.svc.<clusterDomain>`。外部证书必须覆盖 headless Service FQDN（`<tenant>-hl.<namespace>.svc.<clusterDomain>`）和 pod FQDN；类似 `*.<tenant>-hl.<namespace>.svc.<clusterDomain>` 的 wildcard 可以覆盖生成的 pod FQDN。
+当配置了 `caTrust.clientCaSecretRef`（启用 mTLS）时：
+- Operator 会为 RustFS 容器设置 `RUSTFS_SERVER_MTLS_ENABLE=true`，并将 `RUSTFS_VOLUMES` 中的所有节点间地址切换为 `https://`。由于 RustFS 在 `9000` 端口同时承载 S3 API 与节点间 RPC 流量，所有连往 `:9000` 的 TLS 连接（包括客户端到 Pod 和 Pod 间连接）都必须提供受 `client_ca.crt` 信任的客户端证书。
+- 默认证书的 `tls.crt` 和 `tls.key` 会同时投影到 `mountPath` 下的 `rustfs_cert.pem`/`rustfs_key.pem` 以及 `client_cert.pem`/`client_key.pem`；`clientCaSecretRef` 会投影为 `client_ca.crt`，且 Operator 在调用管理接口与 STS 时也会使用该默认证书作为客户端身份。
+- 当 `manageCertificate: true` 且未指定 `certManager.usages` 时，默认 `Certificate` 会自动请求 `usages: ["server auth", "client auth"]`，并在标记 TLS Ready 前校验签发的默认证书具备客户端认证用途且由 `clientCaSecretRef` 信任。
+- 就绪探针默认使用带 `--cert` 和 `--key` 的 `curl` 访问 `https://127.0.0.1:9000/health/ready`，存活与启动探针使用 `9000` 端口的 `tcpSocket`。对于不含 `curl` 的 distroless 容器镜像，可在 Operator Deployment 或 `spec.env` 中设置 `TENANT_MTLS_READINESS_PROBE=tcp` 以回退到 `9000` 端口的 `tcpSocket`（注意：`tcpSocket` 在 `9000` 端口接受连接后即视为成功，不会等待 `/health/ready` 读仲裁就绪，因此 Pod 可能会在读仲裁建立前被标记为 Ready 或推进 StatefulSet 滚动更新；详见 [rustfs/rustfs#9256](https://github.com/rustfs/rustfs/issues/9256)）。
+- 由于 `rustls` 要求客户端信任根包含 `basicConstraints: CA:TRUE`，请使用基于 CA 证书（`isCA: true`）的 `cert-manager` CA `Issuer`，而不是直接使用签发叶子证书的 `selfSigned` `Issuer`。
+
 配置了 `certificates` 时，进程级 trust 应放在顶层 `caTrust` 或 `default: true` 证书条目的 `caTrust` 中。旧的 `certManager.caTrust` 只对单证书写法生效，非默认条目上的 `certManager.caTrust` 会被拒绝。
 
 ### 7.6 日志配置
@@ -896,20 +927,67 @@ spec:
 
 ### 7.8 初始化 Provisioning
 
-Operator 可以在 Tenant workload Ready 后自动创建 RustFS policy、user 和 bucket。需要配置：
+Operator 可以在 Tenant workload Ready 后自动创建 RustFS policy、user、远程 tier 和 bucket。需要配置：
 
 - `spec.credsSecret`：RustFS 管理员凭据。
 - `spec.policies`：从 ConfigMap 读取 policy document。
 - `spec.users`：普通用户。每个 user 必须至少直接绑定一个 policy。
+- `spec.tiers`：bucket 生命周期迁移操作使用的远程存储层（tier）。
 - `spec.buckets`：bucket、版本控制、Object Lock 及默认保留策略、匿名访问（`Private` / `Download` / `Upload` / `Public`），或来自 ConfigMap 的自定义 bucket policy。非 `Private` 的 `anonymous` 值与 `policy` 互斥。未设置 `policy` 时，显式设置 `anonymous: Private` 会删除此前由 Operator 应用的 bucket policy；若现有 policy 不归 Operator 管理，则报告冲突而不删除。为兼容旧对象，`Private` 与 `policy` 同时存在时继续以自定义 policy 为准。两者都省略时，Operator 不会改写已有 bucket policy，并会保留所有权记录供后续显式切换为 `Private` 时校验。
 
 Bucket 版本控制和 Object Lock 采用声明式但保守的调和策略。`versioning: true` 启用版本控制。`versioning: false` 会让从未启用版本控制的 bucket 保持原状，或在版本控制已启用后请求 S3 `Suspended`；省略该字段时保持现状，除非 Object Lock 要求先启用版本控制。`objectLock: true` 会在版本控制启用后开启 Object Lock。Object Lock 不可关闭；当线上 bucket 已启用 Object Lock 时，Operator 会拒绝 `objectLock: false` 或暂停版本控制。`objectLockConfiguration` 管理默认保留规则：省略 `state` 等同于 `Present`，此时必须设置 `mode: Governance` 或 `Compliance` 以及 `days`；`state: Absent` 必须省略 `mode` 和 `days`，仅移除默认规则。完全省略 `objectLockConfiguration` 时，不管理已有默认保留规则。Operator 可以接管与声明完全相同的线上规则，但只有线上配置哈希仍与 status 中最后一次应用的配置一致时，才会替换或移除不同规则。默认保留策略只作用于之后创建的对象版本，不会追溯锁定已有版本。
 
-每个 bucket 还可以通过 `lifecycle.state: Present` 声明一个或多个 S3 生命周期规则。当前 schema 支持按正整数天数过期对象，以及按正整数天数清理未完成的分片上传；每条规则必须有唯一 ID、`Enabled` 或 `Disabled` 状态，并显式指定 prefix filter（`prefix: ""` 表示全部对象）。`lifecycle.state: Absent` 表示请求删除，且不能包含规则。Operator 可以接管与声明完全相同的现有配置，但没有 `status.provisioning.buckets` 中匹配的所有权哈希时，不会覆盖或删除不同的现有配置。省略 `lifecycle` 时不会调用 Lifecycle API，也不会改动现有配置。
+Bucket 默认加密通过 `encryption` 声明。`mode: SSE-S3` 写入 S3 `AES256`，并要求 RustFS 具备 SSE-S3 密钥：Tenant 设置 `spec.encryption.enabled`，或在 `spec.env` 中提供 `RUSTFS_SSE_S3_MASTER_KEY`（base64 编码的 32 字节密钥，直接设置或来自 Secret key），Operator 会在应用 bucket 默认加密前校验该密钥。`mode: SSE-KMS` 写入 `aws:kms`，要求设置 `spec.encryption.enabled`，并使用 `kmsKeyId`；省略时使用 Tenant 的 `spec.encryption.defaultKeyId`。任一 key 变更时，Operator 会重新应用其拥有的配置。默认加密只作用于设置之后写入的对象，不会重新加密已有对象。`state: Absent`（不能包含 `mode` 和 `kmsKeyId`）表示移除该配置。Operator 可以接管与声明一致的线上配置，但只有线上配置哈希与 `status.provisioning.buckets` 中最后记录的配置一致时，才会替换或移除不同的配置。省略 `encryption` 时不会调用加密 API，也不会改动现有配置。
+
+每个 bucket 还可以通过 `lifecycle.state: Present` 声明一个或多个 S3 生命周期规则。当前 schema 支持按正整数天数过期对象、按正整数天数清理未完成的分片上传、通过 `transition` 在零天或更多天后迁移当前版本，以及通过 `noncurrentVersionTransition` 在零天或更多天后迁移非当前版本；每条规则必须有唯一 ID、`Enabled` 或 `Disabled` 状态，并显式指定 prefix filter（`prefix: ""` 表示全部对象）。`lifecycle.state: Absent` 表示请求删除，且不能包含规则。Operator 可以接管与声明完全相同的现有配置，但没有 `status.provisioning.buckets` 中匹配的所有权哈希时，不会覆盖或删除不同的现有配置。省略 `lifecycle` 时不会调用 Lifecycle API，也不会改动现有配置。
+
+迁移类操作会把数据移动到远程层（tier）。`storageClass` 是 tier 名称：可以是 `spec.tiers` 中声明的 tier，也可以是通过其他方式（例如 `rc ilm tier add`）在 RustFS 中注册的 tier。tier 名称只能包含大写 ASCII 字母、数字、`_` 和 `-`，`STANDARD` 和 `REDUCED_REDUNDANCY` 为保留名称。在应用包含迁移操作的生命周期配置之前，Operator 会检查所有被引用的 tier 是否存在；如果有 tier 尚未注册，bucket 会保持 `Pending` 状态并在消息中列出该 tier，Operator 会持续重试，因此可以在添加规则之后再注册 tier。被引用且在 `spec.tiers` 中声明的 tier 还必须处于 `Ready` 状态：该 tier 处于等待状态时 bucket 保持 `Pending`；该 tier 失败（例如 `TierConflict`）时 bucket 也会失败，并在消息中列出该 tier。
+
+`spec.tiers` 用于注册兼容 S3 的远程 tier（`type: S3`、`RustFS` 或 `MinIO`）。tier 会先于 bucket 调和，因此生命周期规则可以引用同一 Tenant 中声明的 tier。每个 tier 需要设置远程 `endpoint` 和 `bucket`，可选的 `prefix` 和 `region`，以及 `credsSecret`：位于 Tenant namespace、包含 `accesskey` 和 `secretkey`（均至少 8 个字符）的 Secret。RustFS 不会返回 tier 的 secret key，因此 Operator 会在 `status.provisioning.tiers` 中记录 Secret 的 `resourceVersion`，并在 Secret 变更、`credsSecret` 指向另一个 Secret，或 RustFS 列出的 access key 与 Secret 不一致时更新 tier 凭据。RustFS 不能修改已注册 tier 的类型、endpoint、bucket、prefix 或 region：同名但配置不同的现有 tier 会报告为 `TierConflict` 且不会被改动；配置一致的现有 tier 会被接管。如果远程 prefix 中已有对象，RustFS 会拒绝注册该 tier；仅当该 prefix 属于此 Tenant 时（例如恢复之后）才设置 `force: true`。从 spec 中移除的 tier 会保留在 RustFS 中。
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cold-tier
+  namespace: storage
+type: Opaque
+stringData:
+  accesskey: <remote access key>
+  secretkey: <remote secret key>
+---
+apiVersion: rustfs.com/v1alpha1
+kind: Tenant
+metadata:
+  name: rustfs-a
+  namespace: storage
+spec:
+  # credsSecret 和 pools 参见下方完整示例
+  tiers:
+    - name: COLD
+      type: S3
+      endpoint: https://s3.example.com
+      bucket: rustfs-cold
+      prefix: rustfs-a/
+      credsSecret:
+        name: cold-tier
+  buckets:
+    - name: app-data
+      lifecycle:
+        state: Present
+        rules:
+          - id: to-cold
+            status: Enabled
+            filter:
+              prefix: ""
+            transition:
+              days: 7
+              storageClass: COLD
+```
 
 Kubernetes 或 RustFS 管理/S3 API 的瞬时失败（超时、429、5xx、连接错误、TLS 未就绪）会把 provisioning 条目保持为 `Pending` 并重新入队，而不会把 Tenant 标为 `Failed`。永久性 4xx 配置错误仍会失败并等待 spec 或对象变更。
 
-ConfigMap 和 user Secret 必须位于 Tenant namespace。Operator 会从 Tenant spec 建立反向引用索引，因此被引用资源的创建或更新会触发所有引用它的 Tenant reconcile；无需要求或修改资源标签，也不需要对这些资源拥有写权限。
+ConfigMap、user Secret 和 tier Secret 必须位于 Tenant namespace。Operator 会从 Tenant spec 建立反向引用索引，因此被引用资源的创建或更新会触发所有引用它的 Tenant reconcile；无需要求或修改资源标签，也不需要对这些资源拥有写权限。
 
 Policy document 由 RustFS 解析。请使用 `arn:aws:s3:::bucket` 和 `arn:aws:s3:::bucket/*` 这类 S3 ARN resource 写法；如需匹配所有 bucket，请使用 `arn:aws:s3:::*`。RustFS policy parser 不接受裸 `Resource: "*"`。
 
@@ -948,6 +1026,15 @@ stringData:
   accesskey: appuser01
   secretkey: appuser01secret
 ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rustfs-sse-s3
+  namespace: storage
+stringData:
+  # openssl rand -base64 32
+  master-key: REPLACE_WITH_BASE64_32_BYTE_KEY
+---
 apiVersion: rustfs.com/v1alpha1
 kind: Tenant
 metadata:
@@ -961,6 +1048,12 @@ spec:
       servers: 1
       persistence:
         volumesPerServer: 4
+  env:
+    - name: RUSTFS_SSE_S3_MASTER_KEY
+      valueFrom:
+        secretKeyRef:
+          name: rustfs-sse-s3
+          key: master-key
   policies:
     - name: app-readwrite
       document:
@@ -980,6 +1073,8 @@ spec:
       objectLockConfiguration:
         mode: Compliance
         days: 30
+      encryption:
+        mode: SSE-S3
       anonymous: Download
       lifecycle:
         state: Present

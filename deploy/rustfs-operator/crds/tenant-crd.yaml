@@ -1235,6 +1235,43 @@ spec:
                       enum:
                       - Retain
                       type: string
+                    encryption:
+                      description: |-
+                        Default bucket encryption. Omission leaves the live configuration unmanaged; `Absent`
+                        removes only a configuration previously owned by the operator.
+                      nullable: true
+                      properties:
+                        kmsKeyId:
+                          description: KMS key for `SSE-KMS`. Omission uses the Tenant `spec.encryption.defaultKeyId`.
+                          maxLength: 1024
+                          minLength: 1
+                          nullable: true
+                          pattern: ^[A-Za-z0-9._:/+=@-]+$
+                          type: string
+                        mode:
+                          description: |-
+                            `SSE-S3` stores S3 `AES256` and requires Tenant KMS or `RUSTFS_SSE_S3_MASTER_KEY` in
+                            `spec.env`; `SSE-KMS` stores `aws:kms` and requires `spec.encryption.enabled` on the Tenant.
+                          enum:
+                          - SSE-S3
+                          - SSE-KMS
+                          - null
+                          nullable: true
+                          type: string
+                        state:
+                          description: Omission is equivalent to `Present`.
+                          enum:
+                          - Present
+                          - Absent
+                          - null
+                          nullable: true
+                          type: string
+                      type: object
+                      x-kubernetes-validations:
+                      - message: Present bucket encryption requires mode; Absent forbids mode and kmsKeyId
+                        rule: '(!has(self.state) || self.state == ''Present'') ? has(self.mode) : !has(self.mode) && !has(self.kmsKeyId)'
+                      - message: kmsKeyId requires mode SSE-KMS
+                        rule: '!has(self.kmsKeyId) || (has(self.mode) && self.mode == ''SSE-KMS'')'
                     lifecycle:
                       description: |-
                         Declarative S3 bucket lifecycle configuration. Omission leaves the live lifecycle
@@ -1277,19 +1314,53 @@ spec:
                                 maxLength: 255
                                 minLength: 1
                                 type: string
+                              noncurrentVersionTransition:
+                                description: |-
+                                  Moves noncurrent object versions to a remote tier `noncurrentDays` after they become
+                                  noncurrent. Only meaningful on versioned buckets.
+                                nullable: true
+                                properties:
+                                  noncurrentDays:
+                                    format: int32
+                                    minimum: 0.0
+                                    type: integer
+                                  storageClass:
+                                    minLength: 1
+                                    type: string
+                                required:
+                                - noncurrentDays
+                                - storageClass
+                                type: object
                               status:
                                 enum:
                                 - Enabled
                                 - Disabled
                                 type: string
+                              transition:
+                                description: |-
+                                  Moves current object versions to a remote tier after `days`. `storageClass` names a tier
+                                  registered in RustFS (uppercase); RustFS rejects a lifecycle that references an unknown tier.
+                                nullable: true
+                                properties:
+                                  days:
+                                    format: int32
+                                    minimum: 0.0
+                                    type: integer
+                                  storageClass:
+                                    minLength: 1
+                                    type: string
+                                required:
+                                - days
+                                - storageClass
+                                type: object
                             required:
                             - filter
                             - id
                             - status
                             type: object
                             x-kubernetes-validations:
-                            - message: lifecycle rule must configure expiration or abortIncompleteMultipartUpload
-                              rule: has(self.expiration) || has(self.abortIncompleteMultipartUpload)
+                            - message: lifecycle rule must configure expiration, abortIncompleteMultipartUpload, transition, or noncurrentVersionTransition
+                              rule: has(self.expiration) || has(self.abortIncompleteMultipartUpload) || has(self.transition) || has(self.noncurrentVersionTransition)
                           maxItems: 1000
                           type: array
                           x-kubernetes-list-map-keys:
@@ -1527,6 +1598,16 @@ spec:
                 required:
                 - name
                 type: object
+              disablePodDisruptionBudget:
+                description: |-
+                  Disables the PodDisruptionBudgets the operator creates for each pool.
+
+                  By default every pool that can lose a server without losing write quorum gets a
+                  PodDisruptionBudget named after its StatefulSet, with `minAvailable` derived from the
+                  erasure layout reported by RustFS. Setting this to `true` deletes those budgets;
+                  PodDisruptionBudgets created outside the operator are left untouched.
+                nullable: true
+                type: boolean
               encryption:
                 description: |-
                   Encryption / KMS configuration for server-side encryption.
@@ -3077,6 +3158,41 @@ spec:
               priorityClassName:
                 nullable: true
                 type: string
+              readinessProbe:
+                description: Readiness timing for every RustFS Pod. Omitted fields use operator defaults.
+                nullable: true
+                properties:
+                  failureThreshold:
+                    description: Consecutive failures required to report NotReady. Defaults to 3.
+                    format: int32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
+                  initialDelaySeconds:
+                    description: Seconds before readiness checks begin. Defaults to 0.
+                    format: int32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  periodSeconds:
+                    description: Interval between readiness checks, in seconds. Defaults to 10.
+                    format: int32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
+                  successThreshold:
+                    description: Consecutive successes required to report Ready. Defaults to 1.
+                    format: int32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
+                  timeoutSeconds:
+                    description: Timeout for each readiness check, in seconds. Defaults to 5.
+                    format: int32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
+                type: object
               rpcSecret:
                 description: |-
                   Optional Secret key selector for RustFS internode RPC authentication.
@@ -3154,6 +3270,77 @@ spec:
               serviceAccountName:
                 nullable: true
                 type: string
+              tiers:
+                description: |-
+                  Remote storage tiers that bucket lifecycle transitions can reference by name.
+                  Tiers are reconciled before buckets.
+                items:
+                  description: Remote storage tier registered in RustFS for bucket lifecycle transitions.
+                  properties:
+                    bucket:
+                      description: Remote bucket that receives transitioned objects.
+                      minLength: 1
+                      type: string
+                    credsSecret:
+                      description: |-
+                        Secret with `accesskey` and `secretkey` for the remote bucket. Updating the Secret
+                        rotates the tier credentials in RustFS.
+                      properties:
+                        name:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    deletionPolicy:
+                      enum:
+                      - Retain
+                      type: string
+                    endpoint:
+                      description: Remote S3 endpoint URL, for example `https://gateway.storjshare.io`.
+                      minLength: 1
+                      type: string
+                    force:
+                      description: |-
+                        Register the tier even when the remote prefix already holds objects, for example a
+                        prefix written by this Tenant before a restore. RustFS refuses such a prefix otherwise.
+                      type: boolean
+                    name:
+                      description: |-
+                        Tier name, referenced as `storageClass` by bucket lifecycle transitions. Uppercase ASCII
+                        letters, digits, `_` and `-` only: RustFS looks up a tier by the raw URL path segment.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[A-Z0-9_-]+$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: tier name must not be a reserved storage class
+                        rule: self != 'STANDARD' && self != 'REDUCED_REDUNDANCY'
+                    prefix:
+                      description: Object prefix inside the remote bucket.
+                      type: string
+                    region:
+                      type: string
+                    type:
+                      description: Remote backend of a tier. All three use the S3 API with static credentials.
+                      enum:
+                      - S3
+                      - RustFS
+                      - MinIO
+                      type: string
+                  required:
+                  - bucket
+                  - credsSecret
+                  - endpoint
+                  - name
+                  - type
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               tls:
                 nullable: true
                 properties:
@@ -3892,6 +4079,12 @@ spec:
                         desiredHash:
                           nullable: true
                           type: string
+                        encryptionDesiredHash:
+                          nullable: true
+                          type: string
+                        encryptionLastAppliedHash:
+                          nullable: true
+                          type: string
                         lastAppliedAccessKeyHash:
                           nullable: true
                           type: string
@@ -3969,6 +4162,56 @@ spec:
                     nullable: true
                     type: string
                   policies:
+                    items:
+                      properties:
+                        desiredHash:
+                          nullable: true
+                          type: string
+                        lastAppliedAccessKeyHash:
+                          nullable: true
+                          type: string
+                        lastAppliedGeneration:
+                          format: int64
+                          nullable: true
+                          type: integer
+                        lastAppliedHash:
+                          nullable: true
+                          type: string
+                        lastTransitionTime:
+                          nullable: true
+                          type: string
+                        message:
+                          nullable: true
+                          type: string
+                        name:
+                          type: string
+                        objectLock:
+                          nullable: true
+                          type: boolean
+                        observedSecretName:
+                          nullable: true
+                          type: string
+                        observedSecretResourceVersion:
+                          nullable: true
+                          type: string
+                        policies:
+                          items:
+                            type: string
+                          type: array
+                        reason:
+                          type: string
+                        region:
+                          nullable: true
+                          type: string
+                        state:
+                          type: string
+                      required:
+                      - name
+                      - reason
+                      - state
+                      type: object
+                    type: array
+                  tiers:
                     items:
                       properties:
                         desiredHash:
