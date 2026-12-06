@@ -24,6 +24,41 @@ All notable changes to RustFS Operator are documented in this file. The format i
 
 ### Added
 
+- The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
+
+## [0.0.9]
+
+### Added
+
+- Tenant `spec.tiers` registers S3, RustFS, and MinIO remote tiers and rotates credentials when their Secret changes. Bucket lifecycle rules can move current and noncurrent object versions to a tier once it is ready.
+- Buckets support declarative default encryption for new objects with SSE-S3 or SSE-KMS. The Operator validates the key configuration and reports conflicts when an externally modified setting would be overwritten.
+- Tenant `spec.tls.caTrust.clientCaSecretRef` enables mutual TLS for client and peer connections with cert-manager. Operator admin and STS requests use a client certificate.
+- Tenant `spec.readinessProbe` configures the initial delay, timeout, period, and success and failure thresholds for each Pool.
+- The Operator manages a PodDisruptionBudget for each eligible Pool, using drive placement and online drive counts to preserve the write quorum for the `STANDARD` storage class during node drains.
+- The [Helm installation guide](deploy/rustfs-operator/README.md#installing-the-chart) includes versioned installation commands and an Argo CD Application for the public chart repository.
+
+### Fixed
+
+- Tenant provisioning checks existing buckets with `HeadBucket` before attempting creation. Busy buckets can reach `Ready` even when repeated creation requests would time out. COSI retains its ownership check for same-name buckets.
+- The PodDisruptionBudget calculation treats path-only drive endpoints on a single-node deployment as belonging to one server.
+- Helm defaults to `docker.io/rustfs/operator` for the Operator, Console, and COSI driver. CI checks source and packaged image versions against the release tag. Both Helm charts are packaged from the Docker release commit, or from the requested tag for manual publication.
+
+### Upgrading from 0.0.8
+
+1. Apply the CRDs from the 0.0.9 Operator chart before upgrading the controller. Helm leaves installed CRDs in place. See the [upgrade commands](deploy/rustfs-operator/README.md#upgrading).
+2. If you manage PodDisruptionBudgets yourself, set `spec.disablePodDisruptionBudget: true` on those Tenants before the new Operator starts. If the Operator will manage the budgets, remove existing budgets that select the same Pool Pods. Kubernetes rejects evictions when two budgets select one Pod.
+3. Plan for a StatefulSet rollout. The default readiness timeout increases from one to five seconds. Tenants using the default ServiceAccount roll eligible Pods with `RollingUpdate` and partition zero. A custom ServiceAccount preserves the existing strategy and partition. Set `spec.readinessProbe.timeoutSeconds: 1` to retain the previous timeout.
+
+## [0.0.8] - 2026-10-03
+
+### Changed
+
+- Docker builds in CI and image publication use the smaller `dind-sm-standard-2` runners.
+
+## [0.0.7] - 2026-09-09
+
+### Added
+
 - Optional `rustfs-tenant` Helm chart for a Tenant and separate API/Console Ingress
   or HTTPRoute resources, with backend TLS policies, native YAML/Kustomize examples,
   and networking lifecycle documentation. Existing CRDs and controller behavior are unchanged.
@@ -156,5 +191,8 @@ is unaffected.
 - Pin Operator and RustFS images independently, then verify Tenant readiness and S3 read/write data
   before and after any rollback.
 
-[Unreleased]: https://github.com/rustfs/operator/compare/0.0.6...HEAD
+[Unreleased]: https://github.com/rustfs/operator/compare/0.0.9...HEAD
+[0.0.9]: https://github.com/rustfs/operator/compare/0.0.8...0.0.9
+[0.0.8]: https://github.com/rustfs/operator/compare/0.0.7...0.0.8
+[0.0.7]: https://github.com/rustfs/operator/compare/0.0.6...0.0.7
 [0.0.6]: https://github.com/rustfs/operator/compare/0.0.5...0.0.6

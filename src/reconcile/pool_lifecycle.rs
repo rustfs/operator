@@ -449,7 +449,7 @@ async fn reconcile_single_pool_lifecycle(
     }
 }
 
-async fn rustfs_admin_client(
+pub(super) async fn rustfs_admin_client(
     ctx: &Context,
     tenant: &Tenant,
 ) -> Result<RustfsAdminClient, RustfsClientError> {
@@ -510,7 +510,7 @@ async fn find_rustfs_pool(
         })
 }
 
-fn expected_pool_cmd_line(
+pub(super) fn expected_pool_cmd_line(
     tenant: &Tenant,
     namespace: &str,
     pool: &Pool,
@@ -520,7 +520,7 @@ fn expected_pool_cmd_line(
         .spec
         .tls
         .as_ref()
-        .is_some_and(|tls| tls.enable_internode_https)
+        .is_some_and(|tls| tls.is_enabled() && tls.is_internode_https_enabled())
     {
         "https"
     } else {
@@ -536,7 +536,7 @@ fn expected_pool_cmd_line(
     Ok(tenant.rustfs_pool_volume_spec(pool, scheme, namespace, cluster_domain))
 }
 
-fn same_cmd_line(left: &str, right: &str) -> bool {
+pub(super) fn same_cmd_line(left: &str, right: &str) -> bool {
     left.trim() == right.trim()
 }
 
@@ -695,15 +695,11 @@ fn should_start_decommission(
         ));
     }
 
-    if matches!(existing_state, Some(PoolLifecycleState::Decommissioning))
+    let same_request = matches!(existing_state, Some(PoolLifecycleState::Decommissioning))
         && existing
             .and_then(|status| status.request_id.as_deref())
-            .is_some_and(|request_id| request_id == request.request_id)
-    {
-        return Ok(false);
-    }
-
-    Ok(true)
+            .is_some_and(|request_id| request_id == request.request_id);
+    Ok(!same_request)
 }
 
 fn decommission_started_after_request(

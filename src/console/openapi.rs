@@ -55,12 +55,14 @@ use crate::console::models::topology::{
     TopologyOverviewResponse, TopologyPod, TopologyPool, TopologyTenant, TopologyTenantSummary,
 };
 use crate::types::v1alpha1::provisioning::{
-    BucketAnonymousAccess, BucketLifecycleAbortIncompleteMultipartUpload,
-    BucketLifecycleExpiration, BucketLifecycleRule, BucketLifecycleRuleFilter,
+    BucketAnonymousAccess, BucketEncryptionMode, BucketEncryptionSpec, BucketEncryptionState,
+    BucketLifecycleAbortIncompleteMultipartUpload, BucketLifecycleExpiration,
+    BucketLifecycleNoncurrentVersionTransition, BucketLifecycleRule, BucketLifecycleRuleFilter,
     BucketLifecycleRuleStatus, BucketLifecycleSpec, BucketLifecycleState,
-    BucketObjectLockConfiguration, BucketObjectLockConfigurationState,
+    BucketLifecycleTransition, BucketObjectLockConfiguration, BucketObjectLockConfigurationState,
     BucketObjectLockRetentionMode, ConfigMapKeyReference, PolicyDocumentSource, ProvisioningBucket,
-    ProvisioningDeletionPolicy, ProvisioningPolicy, ProvisioningUser, UserCredentialsSecretRef,
+    ProvisioningDeletionPolicy, ProvisioningPolicy, ProvisioningTier, ProvisioningTierType,
+    ProvisioningUser, TierCredentialsSecretRef, UserCredentialsSecretRef,
 };
 use crate::types::v1alpha1::status::provisioning::{
     BucketVersioningStatus, ProvisioningBucketStatus, ProvisioningItemState,
@@ -129,6 +131,9 @@ use crate::types::v1alpha1::status::provisioning::{
         ProvisioningUser,
         UserCredentialsSecretRef,
         ProvisioningBucket,
+        ProvisioningTier,
+        ProvisioningTierType,
+        TierCredentialsSecretRef,
         ProvisioningDeletionPolicy,
         PolicyDocumentSource,
         ConfigMapKeyReference,
@@ -136,6 +141,9 @@ use crate::types::v1alpha1::status::provisioning::{
         BucketObjectLockConfiguration,
         BucketObjectLockConfigurationState,
         BucketObjectLockRetentionMode,
+        BucketEncryptionSpec,
+        BucketEncryptionState,
+        BucketEncryptionMode,
         BucketLifecycleSpec,
         BucketLifecycleState,
         BucketLifecycleRule,
@@ -143,6 +151,8 @@ use crate::types::v1alpha1::status::provisioning::{
         BucketLifecycleRuleFilter,
         BucketLifecycleExpiration,
         BucketLifecycleAbortIncompleteMultipartUpload,
+        BucketLifecycleTransition,
+        BucketLifecycleNoncurrentVersionTransition,
         CreateTenantRequest,
         CreatePoolRequest,
         PoolInfo,
@@ -792,8 +802,24 @@ mod tests {
         assert!(schemas.contains_key("ProvisioningStatus"));
         assert!(schemas.contains_key("ProvisioningBucketStatus"));
         assert!(schemas.contains_key("BucketLifecycleSpec"));
+        assert!(schemas.contains_key("BucketLifecycleTransition"));
+        assert!(schemas.contains_key("BucketLifecycleNoncurrentVersionTransition"));
         assert!(schemas.contains_key("BucketObjectLockConfiguration"));
+        assert!(schemas.contains_key("BucketEncryptionSpec"));
         assert!(schemas.contains_key("UserCredentialsSecretRef"));
+        assert!(schemas.contains_key("ProvisioningTier"));
+        assert!(schemas.contains_key("ProvisioningTierType"));
+        assert!(schemas.contains_key("TierCredentialsSecretRef"));
+        assert_eq!(
+            spec.pointer("/components/schemas/UpdateTenantRequest/properties/tiers/items/$ref")
+                .and_then(Value::as_str),
+            Some("#/components/schemas/ProvisioningTier")
+        );
+        assert_eq!(
+            spec.pointer("/components/schemas/ProvisioningStatus/properties/tiers/items/$ref")
+                .and_then(Value::as_str),
+            Some("#/components/schemas/ProvisioningItemStatus")
+        );
         assert_eq!(
             spec.pointer("/components/schemas/TenantDetailsResponse/properties/provisioning/$ref")
                 .and_then(Value::as_str),
@@ -829,6 +855,13 @@ mod tests {
             )
             .and_then(Value::as_str),
             Some("#/components/schemas/BucketObjectLockConfiguration")
+        );
+        assert_eq!(
+            spec.pointer(
+                "/components/schemas/ProvisioningBucket/properties/encryption/oneOf/1/$ref",
+            )
+            .and_then(Value::as_str),
+            Some("#/components/schemas/BucketEncryptionSpec")
         );
         assert_eq!(
             spec.pointer("/components/schemas/ProvisioningStatus/properties/buckets/items/$ref")

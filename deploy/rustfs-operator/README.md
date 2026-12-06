@@ -9,16 +9,16 @@ Helm chart for deploying the RustFS Kubernetes operator.
 
 ## Installing the Chart
 
-To install the chart with the release name `rustfs-operator`:
+The public Helm repository is [https://operator.rustfs.com](https://operator.rustfs.com).
+Published chart versions and package URLs are listed in its
+[repository index](https://operator.rustfs.com/index.yaml).
+
+Add the repository and list available versions:
 
 ```bash
-helm install rustfs-operator deploy/rustfs-operator/
-```
-
-To install in a specific namespace:
-
-```bash
-helm install rustfs-operator deploy/rustfs-operator/ --namespace rustfs-system --create-namespace
+helm repo add rustfs-operator https://operator.rustfs.com
+helm repo update
+helm search repo rustfs-operator/rustfs-operator --versions
 ```
 
 Operator STS TLS is enabled while automatic certificate generation is disabled by default.
@@ -26,9 +26,66 @@ Before installing, pre-create `sts-tls` in the release namespace with `tls.crt`,
 `ca.crt`. For development environments only, opt in to Operator-generated certificates with
 `--set sts.tls.auto=true`.
 
+Install the published chart with an explicit version:
+
+```bash
+helm install rustfs-operator rustfs-operator/rustfs-operator \
+  --version 0.0.9 \
+  --namespace rustfs-system \
+  --create-namespace
+```
+
+The examples pin chart version `0.0.9`. Select another version from
+`helm search repo --versions` when installing or upgrading. Inspect that version's
+configuration with `helm show values rustfs-operator/rustfs-operator --version 0.0.9`.
+
 The chart publishes the seven bundled RustFS Grafana dashboards as ConfigMaps by
 default. It does not install Grafana or Prometheus. A Grafana dashboard sidecar
 must watch the ConfigMap namespace and match the configured discovery labels.
+
+### Argo CD
+
+Use the published chart as the Helm source for an Argo CD `Application`:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: rustfs-operator
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://operator.rustfs.com
+    chart: rustfs-operator
+    targetRevision: "0.0.9"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: rustfs-system
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+```
+
+Set `metadata.namespace`, `spec.project`, and `spec.destination` for your Argo CD
+installation. The AppProject must allow this repository, the destination, and
+the chart's cluster-scoped resources, including CRDs and ClusterRoles.
+`targetRevision` selects a published chart version. Server-side apply supports
+the chart's large CRDs. Prepare `sts-tls` in `rustfs-system` before syncing, as
+described above, and supply custom chart settings through `spec.source.helm.valuesObject`.
+See the [Argo CD Helm documentation](https://argo-cd.readthedocs.io/en/stable/user-guide/helm/)
+for additional configuration.
+
+### Install from a Local Checkout
+
+To install the chart from a checkout of this repository, run from the repository root:
+
+```bash
+helm install rustfs-operator deploy/rustfs-operator/ \
+  --namespace rustfs-system \
+  --create-namespace
+```
 
 ### OpenShift Installation
 
@@ -101,6 +158,7 @@ The following table lists the configurable parameters of the RustFS Operator cha
 | `dashboard.enabled` | Publish the bundled RustFS Grafana dashboards as ConfigMaps | `true` |
 | `dashboard.namespace` | Dashboard ConfigMap namespace; empty uses the operator namespace | `""` |
 | `dashboard.additionalLabels` | Labels used by a Grafana sidecar to discover dashboard ConfigMaps | `{grafana_dashboard: "1"}` |
+| `dashboard.annotations` | Annotations applied to every dashboard ConfigMap | `{}` |
 
 The bundled dashboards require a Prometheus data source containing RustFS metrics.
 The default `grafana_dashboard: "1"` label matches the dashboard sidecar defaults
@@ -108,6 +166,17 @@ used by `kube-prometheus-stack`. When a Grafana sidecar only watches its own
 namespace, set `dashboard.namespace` to that namespace or configure the sidecar
 to search the Operator release namespace. The target namespace must already
 exist and the Helm installer must be authorized to create ConfigMaps there.
+
+To group the dashboards in a Grafana folder, use the annotation key configured
+in the Grafana chart's `sidecar.dashboards.folderAnnotation`. For example, if
+that key is `grafana_dashboard_folder` and the dashboard provider has
+`foldersFromFilesStructure` enabled, use these Operator chart values:
+
+```yaml
+dashboard:
+  annotations:
+    grafana_dashboard_folder: "RustFS"
+```
 
 Disable dashboard ConfigMaps when they are managed separately:
 
@@ -121,7 +190,7 @@ helm upgrade --install rustfs-operator deploy/rustfs-operator/ \
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `operator.replicas` | Number of operator replicas | `1` |
-| `operator.image.repository` | Operator image repository | `rustfs/operator` |
+| `operator.image.repository` | Operator image repository | `docker.io/rustfs/operator` |
 | `operator.image.tag` | Operator image tag; empty uses `Chart.appVersion` | `""` |
 | `operator.image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `operator.imagePullSecrets` | Image pull secrets | `[]` |
@@ -176,7 +245,7 @@ Monitor `rustfs_operator_sts_tls_certificate_expiry_timestamp_seconds` and `rust
 
 STS only issues credentials for TLS-enabled Tenants. For Tenant upstream calls, the operator selects the Tenant HTTPS service endpoint and trusts the CA recorded in `status.certificates.tls.caSecretRef`.
 
-Operator STS does not present a client certificate when calling the Tenant. Tenants configured with `spec.tls.certManager.caTrust.clientCaSecretRef` continue to run with server-side mTLS enabled, but Operator STS rejects those Tenants with HTTP 400 and `TenantTlsClientCertificateUnsupported`.
+When calling an mTLS-enabled Tenant (`caTrust.clientCaSecretRef`), the operator presents the Tenant's default certificate (`status.certificates.tls.serverSecretRef`) as its client certificate identity. If a Tenant requires a client certificate but `serverSecretRef` is unavailable, Operator STS rejects the request with HTTP 400 and `TenantTlsClientCertificateUnsupported`.
 
 When `operator.serviceMonitor.enabled=true`, the chart creates scrape targets for both the operator observability endpoint and the Console API `/metrics` endpoint.
 
@@ -298,7 +367,7 @@ field updates the StatefulSet Pod template and starts a rolling update.
 
 ### Tenant Provisioning
 
-Tenants can declare RustFS canned policies, regular users, and buckets directly in `spec.policies`, `spec.users`, and `spec.buckets`. Provisioning starts only after the Tenant workload is ready, uses `spec.credsSecret` as the RustFS admin credential source, and reports progress under `status.provisioning`.
+Tenants can declare RustFS canned policies, regular users, remote tiers, and buckets directly in `spec.policies`, `spec.users`, `spec.tiers`, and `spec.buckets`. Provisioning starts only after the Tenant workload is ready, uses `spec.credsSecret` as the RustFS admin credential source, and reports progress under `status.provisioning`.
 
 User provisioning requires a non-empty direct policy mapping:
 
@@ -336,7 +405,7 @@ spec:
               days: 30
 ```
 
-Policy ConfigMaps and user Secrets must live in the Tenant namespace. `users[].credsSecret.name` selects the credentials Secret; when omitted, the operator falls back to a Secret named after `users[].name` for compatibility with existing manifests. Bucket versioning can be enabled or suspended. Object Lock automatically requires enabled versioning and cannot be disabled after activation; `objectLockConfiguration` manages an optional default `Governance` or `Compliance` retention period in days. Omitting the configuration leaves an existing rule unmanaged, while `state: Absent` removes only an operator-owned default rule. Bucket lifecycle supports expiration and incomplete multipart upload cleanup rules. Omission leaves lifecycle unmanaged; `state: Absent` deletes only a configuration whose live hash still matches the Operator's ownership record. The operator indexes references from Tenant specs, so creating or updating a referenced object enqueues every referencing Tenant without requiring or mutating labels or requiring write access to that object. Provisioned resources are retained when removed from the Tenant spec.
+Policy ConfigMaps, user Secrets, and tier Secrets must live in the Tenant namespace. `users[].credsSecret.name` selects the credentials Secret; when omitted, the operator falls back to a Secret named after `users[].name` for compatibility with existing manifests. Bucket versioning can be enabled or suspended. Object Lock automatically requires enabled versioning and cannot be disabled after activation; `objectLockConfiguration` manages an optional default `Governance` or `Compliance` retention period in days. Omitting the configuration leaves an existing rule unmanaged, while `state: Absent` removes only an operator-owned default rule. `encryption` sets the bucket default encryption (`SSE-S3`, or `SSE-KMS` with an optional `kmsKeyId` when the Tenant enables KMS) with the same ownership rules. Bucket lifecycle supports expiration, incomplete multipart upload cleanup, and transition of current or noncurrent versions to a remote tier registered in RustFS. `spec.tiers` registers such tiers before buckets are reconciled; tier credentials come from `tiers[].credsSecret` and are rotated when the Secret changes, while a live tier with different immutable settings is reported as a conflict. Omission leaves lifecycle unmanaged; `state: Absent` deletes only a configuration whose live hash still matches the Operator's ownership record. The operator indexes references from Tenant specs, so creating or updating a referenced object enqueues every referencing Tenant without requiring or mutating labels or requiring write access to that object. Provisioned resources are retained when removed from the Tenant spec.
 
 ### RBAC Configuration
 
@@ -514,7 +583,9 @@ kubectl apply -f examples/simple-tenant.yaml
 
 ## Upgrading
 
-To upgrade the operator:
+From a checkout of the target release, apply the CRDs before upgrading the Operator.
+Helm leaves installed CRDs in place. The dedicated field manager takes ownership
+of the chart-managed CRD fields, including CRDs originally created by Helm.
 
 ```bash
 kubectl apply --server-side --force-conflicts \
@@ -523,14 +594,23 @@ kubectl apply --server-side --force-conflicts \
 kubectl apply --server-side --force-conflicts \
   --field-manager=rustfs-operator-crd-upgrade \
   -f deploy/rustfs-operator/crds/policybinding-crd.yaml
+```
+
+When upgrading from 0.0.8, set `spec.disablePodDisruptionBudget: true` on any
+Tenant whose Pool budgets you manage yourself. If the Operator will manage
+the budgets, remove any existing budgets that select the same Pool Pods.
+Complete this step before starting the new Operator.
+
+Then upgrade the chart using your installation's values:
+
+```bash
 helm upgrade rustfs-operator deploy/rustfs-operator/ \
   --namespace rustfs-system
 ```
 
-Helm does not upgrade existing CRDs from a chart's `crds/` directory. Apply the
-cluster-scoped CRDs first so the API server accepts fields introduced by the
-new Operator version. The dedicated field manager deliberately takes ownership
-of the chart-managed CRD fields, including CRDs originally created by Helm.
+The default readiness timeout increases from one to five seconds in 0.0.9.
+See the [release notes](../../CHANGELOG.md#upgrading-from-008) for StatefulSet
+rollout behavior.
 
 When adopting OpenShift mode on an existing installation, apply the CRDs first,
 then upgrade the chart with `openshift.enabled=true`, and wait for the Operator

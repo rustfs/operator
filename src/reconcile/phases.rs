@@ -53,8 +53,28 @@ pub(super) struct PoolReconcileSummary {
     any_lifecycle_failed: bool,
     any_lifecycle_canceled: bool,
     lifecycle_requeue_after: Option<Duration>,
+    pod_disruption_budget_requeue_after: Option<Duration>,
     total_replicas: i32,
     ready_replicas: i32,
+}
+
+impl PoolReconcileSummary {
+    /// Every pool is rolled out and ready, and no pool lifecycle work is pending.
+    pub(super) fn workloads_settled(&self) -> bool {
+        !self.any_updating
+            && !self.any_degraded
+            && !self.any_lifecycle_reconciling
+            && !self.any_removed_pool_cleanup_reconciling
+            && !self.any_lifecycle_decommissioned
+            && !self.any_lifecycle_failed
+            && !self.any_lifecycle_canceled
+            && self.total_replicas > 0
+            && self.ready_replicas == self.total_replicas
+    }
+
+    pub(super) fn set_pod_disruption_budget_requeue_after(&mut self, after: Option<Duration>) {
+        self.pod_disruption_budget_requeue_after = after;
+    }
 }
 
 const REMOVED_POOL_CLEANUP_REQUEUE_INTERVAL: Duration = Duration::from_secs(10);
@@ -99,6 +119,12 @@ pub(super) async fn validate_tenant_prerequisites(
     }
 
     if let Err(e) = tenant.validate_additional_volumes() {
+        let status_error = StatusError::from_types_error(&e);
+        patch_status_error(ctx, tenant, &status_error).await;
+        return Err(e.into());
+    }
+
+    if let Err(e) = tenant.validate_readiness_probe() {
         let status_error = StatusError::from_types_error(&e);
         patch_status_error(ctx, tenant, &status_error).await;
         return Err(e.into());
@@ -964,8 +990,11 @@ fn reconcile_requeue_after(
     };
 
     earliest_requeue_after(
-        earliest_requeue_after(lifecycle_requeue, updating_requeue),
-        pod_cleanup_requeue,
+        earliest_requeue_after(
+            earliest_requeue_after(lifecycle_requeue, updating_requeue),
+            pod_cleanup_requeue,
+        ),
+        summary.pod_disruption_budget_requeue_after,
     )
 }
 
@@ -1137,7 +1166,9 @@ async fn reconcile_existing_pool_statefulset(
             tenant,
         )
         .await?;
-        if let Err(e) = ctx.apply(&desired, namespace).await {
+        if let Err(e) =
+            super::readiness::apply_statefulset(ctx, tenant, namespace, &existing_ss, desired).await
+        {
             let status_error = StatusError::statefulset_apply_failed(&ss_name);
             patch_status_error(ctx, tenant, &status_error).await;
             return Err(e.into());
@@ -1574,6 +1605,75 @@ mod tests {
             error,
             Error::Types {
                 source: crate::types::error::Error::InvalidPoolSpec { .. }
+            }
+        ));
+        assert_eq!(status_patches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_readiness_prerequisites_block_before_resource_requests() {
+        use http_body_util::BodyExt;
+
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.spec.readiness_probe = Some(crate::types::v1alpha1::tenant::ReadinessProbeConfig {
+            timeout_seconds: Some(0),
+            ..Default::default()
+        });
+        let status_patches = Arc::new(AtomicUsize::new(0));
+        let service = service_fn({
+            let tenant = tenant.clone();
+            let status_patches = Arc::clone(&status_patches);
+            move |request: Request<Body>| {
+                let tenant = tenant.clone();
+                let status_patches = Arc::clone(&status_patches);
+                async move {
+                    let path = request.uri().path().to_string();
+                    let is_status = path.ends_with("/tenants/test-tenant/status");
+                    assert!(
+                        is_status || path.contains("/events"),
+                        "invalid readiness configuration must stop resource requests: {path}"
+                    );
+                    if is_status {
+                        assert_eq!(request.method(), Method::PATCH);
+                    }
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    if is_status {
+                        assert_eq!(payload["status"]["currentState"], "Blocked");
+                        assert!(
+                            payload["status"]["conditions"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|condition| {
+                                    condition["type"] == "SpecValid"
+                                        && condition["status"] == "False"
+                                        && condition["reason"] == "InvalidReadinessProbe"
+                                        && condition["message"]
+                                            .as_str()
+                                            .unwrap()
+                                            .contains("spec.readinessProbe.timeoutSeconds")
+                                })
+                        );
+                        status_patches.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>(kube_response(
+                            StatusCode::OK,
+                            serde_json::to_value(tenant).unwrap(),
+                        ))
+                    } else {
+                        Ok(kube_response(StatusCode::OK, payload))
+                    }
+                }
+            }
+        });
+        let ctx = Context::new(Client::new(service, "default"));
+        let error = validate_tenant_prerequisites(&ctx, &tenant)
+            .await
+            .expect_err("invalid readiness timing must stop reconciliation");
+        assert!(matches!(
+            error,
+            Error::Types {
+                source: crate::types::error::Error::InvalidReadinessProbe { .. }
             }
         ));
         assert_eq!(status_patches.load(Ordering::SeqCst), 1);

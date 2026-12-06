@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use reqwest::{Certificate, Client as HttpClient, Response, StatusCode};
+use reqwest::{Certificate, Client as HttpClient, Identity, Response, StatusCode};
 
 /// admin_ops: tenant admin operations (user/policy APIs).
 #[path = "admin_ops.rs"]
@@ -33,9 +33,11 @@ mod pool_ops;
 #[path = "s3_ops.rs"]
 mod s3_ops;
 pub use s3_ops::{
+    BucketEncryptionAlgorithm, BucketEncryptionConfiguration,
     BucketLifecycleAbortIncompleteMultipartUpload, BucketLifecycleConfiguration,
-    BucketLifecycleExpiration, BucketLifecycleRule, BucketLifecycleRuleStatus,
-    BucketObjectLockConfiguration, BucketObjectLockDefaultRetention, BucketObjectLockRetentionMode,
+    BucketLifecycleExpiration, BucketLifecycleNoncurrentVersionTransition, BucketLifecycleRule,
+    BucketLifecycleRuleStatus, BucketLifecycleTransition, BucketObjectLockConfiguration,
+    BucketObjectLockDefaultRetention, BucketObjectLockRetentionMode,
     BucketObjectLockRetentionPeriod, BucketVersioningState, BucketVersioningUpdate,
     canonicalize_bucket_lifecycle_xml,
 };
@@ -54,6 +56,7 @@ const LIST_CANNED_POLICIES_PATH: &str = "/rustfs/admin/v3/list-canned-policies";
 const ADD_CANNED_POLICY_PATH: &str = "/rustfs/admin/v3/add-canned-policy";
 const INFO_CANNED_POLICY_PATH: &str = "/rustfs/admin/v3/info-canned-policy";
 const SERVER_INFO_PATH: &str = "/rustfs/admin/v3/info";
+const TIER_PATH: &str = "/rustfs/admin/v3/tier";
 const POOLS_LIST_PATH: &str = "/rustfs/admin/v3/pools/list";
 const POOLS_STATUS_PATH: &str = "/rustfs/admin/v3/pools/status";
 const POOLS_DECOMMISSION_PATH: &str = "/rustfs/admin/v3/pools/decommission";
@@ -118,6 +121,24 @@ pub struct RustfsUserInfo {
     pub policy_names: Vec<String>,
 }
 
+/// Non-secret settings of an S3-style remote tier (`s3`, `rustfs` and `minio` backends).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RustfsTierConfig {
+    pub tier_type: String,
+    pub name: String,
+    pub endpoint: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub region: String,
+}
+
+/// Remote tier listed by `GET /rustfs/admin/v3/tier`. The secret key is never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustfsTier {
+    pub config: RustfsTierConfig,
+    pub access_key: String,
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, PartialEq)]
 pub struct RustfsPoolDecommissionInfo {
     #[serde(rename = "startTime")]
@@ -149,6 +170,29 @@ pub struct RustfsServerInfo {
     pub backend: Option<RustfsErasureBackend>,
     #[serde(default)]
     pub pools: Option<BTreeMap<String, BTreeMap<String, RustfsErasureSetInfo>>>,
+    #[serde(default)]
+    pub servers: Vec<RustfsServerProperties>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, PartialEq)]
+pub struct RustfsServerProperties {
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub drives: Vec<RustfsDriveInfo>,
+}
+
+/// Erasure placement of one drive as reported by `/rustfs/admin/v3/info`.
+#[derive(Debug, Clone, Default, serde::Deserialize, PartialEq)]
+pub struct RustfsDriveInfo {
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub pool_index: Option<i32>,
+    #[serde(default)]
+    pub set_index: Option<i32>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, PartialEq)]
@@ -215,6 +259,7 @@ pub enum RustfsClientError {
     },
     TenantSecretLookupFailed,
     InvalidPolicyName,
+    InvalidTierName,
     InvalidPolicyDocument,
     TenantTlsRequired,
     TenantTlsNotReady,
@@ -236,6 +281,7 @@ pub enum RustfsClientError {
     },
     InvalidBucketVersioningResponse,
     InvalidObjectLockConfigurationResponse,
+    InvalidBucketEncryptionResponse,
     InvalidLifecycleConfigurationResponse,
     ParseResponseFailed,
     SigningFailed,
@@ -255,6 +301,7 @@ impl std::fmt::Display for RustfsClientError {
                 write!(f, "failed to load tenant credential secret")
             }
             Self::InvalidPolicyName => write!(f, "invalid policy name"),
+            Self::InvalidTierName => write!(f, "invalid tier name"),
             Self::InvalidPolicyDocument => write!(f, "failed to parse canned policy response"),
             Self::TenantTlsRequired => write!(f, "STS requires a TLS-enabled tenant"),
             Self::TenantTlsNotReady => write!(f, "tenant TLS status is not ready"),
@@ -287,6 +334,9 @@ impl std::fmt::Display for RustfsClientError {
             Self::InvalidObjectLockConfigurationResponse => {
                 write!(f, "invalid bucket Object Lock configuration response")
             }
+            Self::InvalidBucketEncryptionResponse => {
+                write!(f, "invalid bucket encryption configuration response")
+            }
             Self::ParseResponseFailed => write!(f, "failed to parse AssumeRole response"),
             Self::SigningFailed => write!(f, "failed to compute request signature"),
         }
@@ -301,6 +351,11 @@ impl RustfsClientError {
     /// matching substrings of the (possibly redacted) rendered message.
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::UnexpectedStatus { status, .. } if *status == StatusCode::NOT_FOUND)
+    }
+
+    /// Whether RustFS answered HTTP 409, e.g. a tier whose remote prefix already holds objects.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::UnexpectedStatus { status, .. } if *status == StatusCode::CONFLICT)
     }
 
     /// Network, timeout, and retryable upstream failures. Permanent configuration and
@@ -324,6 +379,7 @@ impl RustfsClientError {
             | Self::EmptyCredentialValue { .. }
             | Self::InvalidCredentialValue { .. }
             | Self::InvalidPolicyName
+            | Self::InvalidTierName
             | Self::InvalidPolicyDocument
             | Self::TenantTlsRequired
             | Self::TenantTlsClientCertificateRequired
@@ -333,6 +389,7 @@ impl RustfsClientError {
             | Self::RequestBuildFailed
             | Self::InvalidBucketVersioningResponse
             | Self::InvalidObjectLockConfigurationResponse
+            | Self::InvalidBucketEncryptionResponse
             | Self::InvalidLifecycleConfigurationResponse
             | Self::SigningFailed => false,
         }
@@ -519,13 +576,36 @@ impl RustfsAdminClient {
         secret_key: impl Into<String>,
         ca_pem: &[u8],
     ) -> Result<Self, RustfsClientError> {
-        let certs = Certificate::from_pem_bundle(ca_pem)
-            .map_err(|_| RustfsClientError::InvalidTenantTlsCa)?;
+        Self::new_with_base_url_tls_material(base_url, access_key, secret_key, Some(ca_pem), None)
+    }
+
+    pub fn new_with_base_url_tls_material(
+        base_url: impl Into<String>,
+        access_key: impl Into<String>,
+        secret_key: impl Into<String>,
+        ca_pem: Option<&[u8]>,
+        client_cert_and_key: Option<(&[u8], &[u8])>,
+    ) -> Result<Self, RustfsClientError> {
         let mut builder = HttpClient::builder()
             .connect_timeout(ADMIN_HTTP_CONNECT_TIMEOUT)
             .timeout(ADMIN_HTTP_REQUEST_TIMEOUT);
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
+        if let Some(ca_pem) = ca_pem {
+            let certs = Certificate::from_pem_bundle(ca_pem)
+                .map_err(|_| RustfsClientError::InvalidTenantTlsCa)?;
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        if let Some((cert_pem, key_pem)) = client_cert_and_key {
+            let mut combined = Vec::with_capacity(cert_pem.len() + 1 + key_pem.len());
+            combined.extend_from_slice(cert_pem);
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(key_pem);
+            let identity = Identity::from_pem(&combined)
+                .map_err(|_| RustfsClientError::TlsClientBuildFailed)?;
+            builder = builder.identity(identity);
         }
         let http_client = builder
             .build()
@@ -557,8 +637,92 @@ impl RustfsAdminClient {
 
 #[cfg(test)]
 mod tests {
-    use super::helpers::build_canonical_query;
+    use super::helpers::{build_canonical_query, parse_tiers};
+    use super::{RustfsTier, RustfsTierConfig};
+    use std::collections::BTreeSet;
+
+    fn parse_tier_names(body: &str) -> Result<BTreeSet<String>, RustfsClientError> {
+        Ok(parse_tiers(body)?
+            .into_iter()
+            .map(|tier| tier.config.name)
+            .collect())
+    }
     use super::{RustfsClientError, StatusCode};
+
+    #[test]
+    fn tier_names_are_read_from_the_backend_object_and_secrets_are_ignored() {
+        // Shape of GET /rustfs/admin/v3/tier from RustFS 1.0.2-preview.2 (credentials replaced).
+        let body = r#"[
+            {"type":"s3","s3":{"name":"COLD","endpoint":"https://s3.example.com","accessKey":"AK","secretKey":"SK","bucket":"cold","prefix":"hot/","region":"us-1","storageClass":""}},
+            {"type":"rustfs","rustfs":{"name":"ARCHIVE","endpoint":"https://archive.example.com","accessKey":"AK","secretKey":"SK","bucket":"archive"}}
+        ]"#;
+
+        let names = parse_tier_names(body).expect("tier list parses");
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            vec!["ARCHIVE".to_string(), "COLD".to_string()]
+        );
+        assert!(parse_tier_names("[]").expect("empty list").is_empty());
+        assert!(parse_tier_names("null").expect("null list").is_empty());
+    }
+
+    #[test]
+    fn tier_settings_are_read_without_the_secret_key() {
+        let body = r#"[
+            {"type":"s3","s3":{"name":"COLD","endpoint":"https://gateway.example.com","accessKey":"AK","secretKey":"REDACTED","bucket":"cold","prefix":"rustfs/","region":"us-1","storageClass":""}},
+            {"type":"minio","minio":{"name":"ARCHIVE","endpoint":"https://minio.example.com","accessKey":"AK2","secretKey":"REDACTED","bucket":"archive"}}
+        ]"#;
+
+        let tiers = parse_tiers(body).expect("tier list parses");
+        assert_eq!(
+            tiers,
+            vec![
+                RustfsTier {
+                    config: RustfsTierConfig {
+                        tier_type: "s3".to_string(),
+                        name: "COLD".to_string(),
+                        endpoint: "https://gateway.example.com".to_string(),
+                        bucket: "cold".to_string(),
+                        prefix: "rustfs/".to_string(),
+                        region: "us-1".to_string(),
+                    },
+                    access_key: "AK".to_string(),
+                },
+                RustfsTier {
+                    config: RustfsTierConfig {
+                        tier_type: "minio".to_string(),
+                        name: "ARCHIVE".to_string(),
+                        endpoint: "https://minio.example.com".to_string(),
+                        bucket: "archive".to_string(),
+                        prefix: String::new(),
+                        region: String::new(),
+                    },
+                    access_key: "AK2".to_string(),
+                },
+            ]
+        );
+        assert!(!format!("{tiers:?}").contains("REDACTED"));
+    }
+
+    #[test]
+    fn tier_list_without_a_backend_name_is_rejected() {
+        for body in [
+            r#"{"type":"s3"}"#,
+            r#"[{"s3":{"name":"COLD"}}]"#,
+            r#"[{"type":"s3","s3":{}}]"#,
+            r#"[{"type":"s3","s3":{"name":""}}]"#,
+            r#"[{"type":"s3","minio":{"name":"COLD"}}]"#,
+            "not json",
+        ] {
+            assert!(
+                matches!(
+                    parse_tier_names(body),
+                    Err(RustfsClientError::ParseResponseFailed)
+                ),
+                "{body} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn canonical_query_uses_sigv4_uri_encoding_and_encoded_sort_order() {

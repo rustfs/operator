@@ -2,7 +2,7 @@
 
 A Kubernetes operator for [RustFS](https://rustfs.com/) object storage, written in Rust with [kube-rs](https://github.com/kube-rs/kube). It reconciles a **`Tenant` custom resource** (`rustfs.com/v1alpha1`), validates referenced credential and KMS Secrets, and applies ServiceAccounts, Services, and StatefulSets so RustFS runs inside your cluster, from single-node single-disk development tenants to erasure-coded distributed clusters.
 
-**Status:** v0.0.6 — under active development.
+**Status:** v0.0.9 — under active development.
 
 ## Features
 
@@ -24,6 +24,13 @@ RustFS **S3 API** and **RustFS Console UI** inside a Tenant are exposed on **900
 - **console-web** (optional) — **Node.js ≥ 20.19** and `pnpm install` in `console-web/` if you run frontend lint/format or UI dev.
 
 ## Quick start
+
+**Helm and Argo CD**
+
+Published Operator charts are available from [https://operator.rustfs.com](https://operator.rustfs.com).
+See the [Helm installation guide](deploy/rustfs-operator/README.md#installing-the-chart)
+for repository setup, available versions, and installation commands, or use the
+[Argo CD Application example](deploy/rustfs-operator/README.md#argo-cd).
 
 **Local CLI**
 

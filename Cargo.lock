@@ -1870,7 +1870,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "operator"
-version = "0.0.6"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "axum",
@@ -2582,7 +2582,10 @@ dependencies = [
 name = "rustfs-cosi-driver"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "hex",
+ "http",
+ "http-body-util",
  "k8s-openapi",
  "kube",
  "prost",
@@ -2598,6 +2601,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-build",
+ "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
 ]
