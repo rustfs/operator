@@ -26,6 +26,10 @@ All notable changes to RustFS Operator are documented in this file. The format i
 
 - The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
 
+### Fixed
+
+- The bundled RustFS Grafana dashboard scopes every query, including bucket usage, to the selected storage cluster. A Grafana instance that monitors several RustFS clusters no longer mixes their metrics in one panel. The dashboards are vendored from RustFS revision `7d8ba20`.
+
 ## [0.0.9]
 
 ### Added
