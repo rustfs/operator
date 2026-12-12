@@ -619,6 +619,8 @@ capabilities，满足 Kubernetes Pod Security `restricted` 对应要求。显式
 UID 0 场景未设置 `runAsNonRoot` 时也会推导为 `false`。建议迁移到非零 UID；
 root 工作负载不能用于 `restricted` namespace。
 
+如果已手动给 StatefulSet 的 Pod 模板添加注解，请将同名注解和当前字符串值写入 Tenant 的 `spec.podAnnotations`。值相同的存储池可以直接交给 Operator 管理，无需重建 Pod。之后在 Tenant 中修改或删除该注解即可，模板上的其他自定义注解会保留。如果在同一次修改中更新镜像并删除仍由双方管理的注解，该存储池的 Pod 模板可能更新两次。
+
 在 OpenShift 上，应在 Pool 级使用显式空对象，把运行身份和容器安全设置交给
 namespace SCC；该契约与 MinIO Operator 保持一致：
 

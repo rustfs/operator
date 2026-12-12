@@ -54,8 +54,44 @@ const DEFAULT_FS_GROUP: i64 = 10001;
 const LAST_TOKIO_IO_URING_BETA: u32 = 8;
 pub const RUNTIME_DEFAULT_IMAGE_ACK_ANNOTATION: &str =
     "operator.rustfs.com/runtime-default-image-ack";
+
 // Kubernetes caps Localhost AppArmor names at PATH_MAX - 1 bytes.
 const MAX_APP_ARMOR_LOCALHOST_PROFILE_LENGTH: usize = 4095;
+
+/// Pod template annotation keys claimed by our SSA manager and by other writers.
+pub(crate) fn pod_annotation_owners(sts: &v1::StatefulSet) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    let mut operator = BTreeSet::new();
+    let mut others = BTreeSet::new();
+    for entry in sts
+        .metadata
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter(|e| e.subresource.is_none())
+    {
+        let Some(fields) = entry
+            .fields_v1
+            .as_ref()
+            .and_then(|fields| {
+                fields
+                    .0
+                    .pointer("/f:spec/f:template/f:metadata/f:annotations")
+            })
+            .and_then(|fields| fields.as_object())
+        else {
+            continue;
+        };
+        let owners = if entry.manager.as_deref() == Some("rustfs-operator")
+            && entry.operation.as_deref() == Some("Apply")
+        {
+            &mut operator
+        } else {
+            &mut others
+        };
+        owners.extend(fields.keys().filter_map(|key| key.strip_prefix("f:")));
+    }
+    (operator, others)
+}
 
 pub(crate) fn uses_unpartitioned_rolling_update(
     strategy: Option<&v1::StatefulSetUpdateStrategy>,
@@ -1934,16 +1970,32 @@ impl Tenant {
             return Ok(true);
         }
 
-        // Check if pod template annotations changed (TLS hash rollout lives here).
-        if existing_template
+        let live_annotations = existing_template
             .metadata
             .as_ref()
-            .and_then(|m| m.annotations.as_ref())
-            != desired_template
-                .metadata
-                .as_ref()
-                .and_then(|m| m.annotations.as_ref())
-        {
+            .and_then(|m| m.annotations.as_ref());
+        let desired_annotations = desired_template
+            .metadata
+            .as_ref()
+            .and_then(|m| m.annotations.as_ref());
+        let (owned, _) = pod_annotation_owners(existing);
+        // Claim declared keys even when a manual patch already set the requested value.
+        // Unrelated annotations can be managed independently on the same template.
+        let annotations_changed = if existing.metadata.managed_fields.is_some() {
+            desired_annotations
+                .into_iter()
+                .flatten()
+                .any(|(key, value)| {
+                    live_annotations.and_then(|live| live.get(key)) != Some(value)
+                        || !owned.contains(key.as_str())
+                })
+                || owned.iter().any(|key| {
+                    !desired_annotations.is_some_and(|desired| desired.contains_key(*key))
+                })
+        } else {
+            live_annotations != desired_annotations
+        };
+        if annotations_changed {
             return Ok(true);
         }
 
@@ -3959,6 +4011,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pod_annotations_adopt_matching_keys_and_ignore_unrelated_template_annotations() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        let key = "example.com/declared";
+        tenant.spec.pod_annotations = Some([(key.into(), "same".into())].into());
+        let pool = &tenant.spec.pools[0];
+        let mut sts = tenant.new_statefulset(pool).unwrap();
+        sts.spec
+            .as_mut()
+            .unwrap()
+            .template
+            .metadata
+            .as_mut()
+            .unwrap()
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert("example.com/external".into(), "keep".into());
+        let mut manager = serde_json::json!({
+            "manager": "kubectl-patch", "operation": "Update", "fieldsType": "FieldsV1",
+            "fieldsV1": {"f:spec": {"f:template": {"f:metadata": {"f:annotations": {"f:example.com/declared": {}}}}}}
+        });
+        sts.metadata.managed_fields =
+            Some(serde_json::from_value(serde_json::json!([manager])).unwrap());
+        assert!(tenant.statefulset_needs_update(&sts, pool).unwrap());
+        manager["manager"] = "rustfs-operator".into();
+        manager["operation"] = "Apply".into();
+        sts.metadata.managed_fields =
+            Some(serde_json::from_value(serde_json::json!([manager])).unwrap());
+        assert!(!tenant.statefulset_needs_update(&sts, pool).unwrap());
     }
 
     #[test]

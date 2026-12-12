@@ -38,6 +38,7 @@ mod services;
 mod workloads;
 
 pub use workloads::RUNTIME_DEFAULT_IMAGE_ACK_ANNOTATION;
+pub(crate) use workloads::pod_annotation_owners;
 pub(crate) use workloads::uses_unpartitioned_rolling_update;
 
 pub(crate) const MAX_TENANT_POOLS: u32 = 32;
