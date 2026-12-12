@@ -602,6 +602,7 @@ ConfigMap 更新投射到 Pod。需要让更新进入运行中的 Pod 时，请�
 | `priorityClassName` | Tenant 级 PriorityClass。 |
 | `lifecycle` | Kubernetes 容器 lifecycle hook。 |
 | `podManagementPolicy` | StatefulSet pod management policy。 |
+| `podAnnotations` | 写入每个存储池 Pod 模板的注解，值为字符串。Operator 保留 `operator.rustfs.com/tls-hash` 用于证书更新。 |
 | `podDeletionPolicyWhenNodeIsDown` | 节点 NotReady/Unknown 时的 Pod 删除策略。 |
 | `disablePodDisruptionBudget` | 设为 `true` 时不再为各 Pool 创建 PodDisruptionBudget，并删除 Operator 已创建的 PodDisruptionBudget。 |
 | `securityContext` | 所有 RustFS Pool 的 Pod SecurityContext 覆盖。 |
