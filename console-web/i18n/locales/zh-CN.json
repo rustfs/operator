@@ -79,6 +79,12 @@
   "Delete": "删除",
   "Copy Name": "复制名称",
   "Copy YAML": "复制 YAML",
+  "Tenant Console service is unavailable": "租户 Console 服务不可用",
+  "Command copied": "命令已复制",
+  "Copy command": "复制命令",
+  "From the cluster network": "从集群网络访问",
+  "From your computer": "从本机访问",
+  "Run this command in a terminal and keep it running before opening the local Console.": "请在终端执行以下命令，保持端口转发运行，然后打开本机 Console。",
   "Open Console": "访问 Console",
   "Name copied": "名称已复制",
   "YAML copied": "YAML 已复制",
@@ -280,5 +286,13 @@
   "Update failed": "更新失败",
   "Events stream could not be loaded": "事件流无法加载",
   "Events data could not be parsed": "事件数据无法解析",
-  "Events stream error": "事件流错误"
+  "Events stream error": "事件流错误",
+  "Loading...": "正在加载…",
+  "Clear filters": "清除筛选条件",
+  "Retry": "重试",
+  "Actions for {name}": "{name} 的操作",
+  "Breadcrumb": "当前位置",
+  "Expand navigation": "展开导航",
+  "Collapse navigation": "收起导航",
+  "Delete Tenant": "删除租户"
 }

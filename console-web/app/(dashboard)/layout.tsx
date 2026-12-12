@@ -1,9 +1,9 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { Suspense, useEffect, useState } from "react"
 import Image from "next/image"
 import Link from "next/link"
-import { usePathname } from "next/navigation"
+import { usePathname, useSearchParams } from "next/navigation"
 import { useTranslation } from "react-i18next"
 import { Dialog } from "radix-ui"
 import {
@@ -12,6 +12,7 @@ import {
   RiGithubLine,
   RiLogoutBoxLine,
   RiMenuLine,
+  RiSideBarLine,
   RiServerLine,
   RiTwitterXLine,
   RiUser3Line,
@@ -23,6 +24,7 @@ import { ThemeSwitcher } from "@/components/theme-switcher"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { useAuth } from "@/contexts/auth-context"
+import { config } from "@/lib/config"
 import { routes } from "@/lib/routes"
 import { cn } from "@/lib/utils"
 
@@ -34,25 +36,100 @@ const GITHUB_URL = "https://github.com/rustfs/operator"
 const X_URL = "https://x.com/rustfsofficial"
 
 function isNavItemActive(pathname: string, href: string) {
-  return pathname === href || (href !== routes.dashboard && pathname.startsWith(href))
+  return pathname === href || (href !== routes.dashboard && pathname.startsWith(href + "/"))
+}
+
+function TenantBreadcrumb() {
+  const params = useSearchParams()
+  const namespace = params.get("namespace")
+  const name = params.get("name")
+  if (!namespace || !name) return null
+  return (
+    <>
+      <span aria-hidden="true">/</span>
+      <span className="min-w-0 truncate" title={namespace}>
+        {namespace}
+      </span>
+      <span aria-hidden="true">/</span>
+      <span className="min-w-0 truncate font-medium text-foreground" title={name} aria-current="page">
+        {name}
+      </span>
+    </>
+  )
+}
+
+function Breadcrumb({ pathname }: { pathname: string }) {
+  const { t } = useTranslation()
+  const path = pathname.replace(/\/$/, "")
+  const isTenantDetail = path === routes.tenants + "/detail"
+  const isNewTenant = path === routes.tenantNew
+  return (
+    <nav aria-label={t("Breadcrumb")} className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
+      {isTenantDetail || isNewTenant ? (
+        <>
+          <Link href={routes.tenants} prefetch={false} className="shrink-0 hover:text-link">
+            {t("Tenants")}
+          </Link>
+          {isNewTenant ? (
+            <>
+              <span aria-hidden="true">/</span>
+              <span className="truncate text-foreground" aria-current="page">
+                {t("Create Tenant")}
+              </span>
+            </>
+          ) : (
+            <Suspense fallback={null}>
+              <TenantBreadcrumb />
+            </Suspense>
+          )}
+        </>
+      ) : (
+        <span className="truncate text-foreground" aria-current="page">
+          {t(isNavItemActive(path, routes.tenants) ? "Tenants" : "Dashboard")}
+        </span>
+      )}
+    </nav>
+  )
 }
 
 function SidebarNavigation({
   pathname,
   onNavigate,
   showExternalLinks = false,
+  collapsed = false,
 }: {
   pathname: string
   onNavigate?: () => void
   showExternalLinks?: boolean
+  collapsed?: boolean
 }) {
   const { t } = useTranslation()
 
   return (
     <div className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
-      <div className="flex min-w-0 items-baseline gap-2 px-4 py-6">
-        <Link href="/" prefetch={false} className="inline-flex items-center gap-2" onClick={onNavigate}>
-          <Image src="/logo.svg" width={64} height={16} alt="RustFS" className="h-4 w-auto shrink-0" />
+      <div className={cn("flex h-16 items-center", collapsed ? "justify-center" : "px-4")}>
+        <Link
+          href={routes.dashboard}
+          prefetch={false}
+          aria-label={t("RustFS Operator Console")}
+          className="inline-flex min-w-0 items-center gap-2"
+          onClick={onNavigate}
+        >
+          <Image
+            src={config.basePath + (collapsed ? "/logo-symbol.svg" : "/logo.svg")}
+            width={collapsed ? 24 : 112}
+            height={24}
+            alt=""
+            className="h-auto shrink-0 dark:hidden"
+          />
+          <Image
+            src={config.basePath + (collapsed ? "/logo-symbol-dark.svg" : "/logo-dark.svg")}
+            width={collapsed ? 24 : 112}
+            height={24}
+            alt=""
+            className="hidden h-auto shrink-0 dark:block"
+          />
+          {!collapsed && <span className="text-xs text-muted-foreground">Operator</span>}
         </Link>
       </div>
       <nav className="flex flex-col gap-0.5 px-2" aria-label={t("Navigation")}>
@@ -65,16 +142,19 @@ function SidebarNavigation({
               href={item.href}
               prefetch={false}
               onClick={onNavigate}
+              aria-label={t(item.labelKey)}
+              title={collapsed ? t(item.labelKey) : undefined}
               aria-current={active ? "page" : undefined}
               className={cn(
-                "flex min-h-11 items-center gap-3 rounded-none px-2.5 py-2 text-xs font-medium transition-colors lg:min-h-0",
+                "relative flex min-h-11 items-center gap-3 px-3 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring lg:min-h-8",
+                collapsed && "justify-center px-0",
                 active
-                  ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                  ? "bg-selection font-semibold text-link before:absolute before:inset-y-2 before:start-0 before:w-0.5 before:bg-primary"
                   : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
               )}
             >
               <Icon className="size-4 shrink-0" />
-              {t(item.labelKey)}
+              {!collapsed && t(item.labelKey)}
             </Link>
           )
         })}
@@ -103,8 +183,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const { logout } = useAuth()
   const pathname = usePathname()
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false)
-  const activeItem = navItems.find((item) => isNavItemActive(pathname, item.href)) ?? navItems[0]
-  const ActiveIcon = activeItem.icon
+  const [collapsed, setCollapsed] = useState(false)
 
   useEffect(() => {
     const desktopMediaQuery = window.matchMedia("(min-width: 1024px)")
@@ -119,12 +198,30 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   return (
     <AuthGuard>
       <div className="flex h-dvh overflow-hidden">
-        <aside className="hidden h-full w-64 shrink-0 overflow-hidden border-r border-sidebar-border lg:block">
-          <SidebarNavigation pathname={pathname} />
+        <aside
+          id="desktop-navigation"
+          className={cn(
+            "hidden h-full shrink-0 overflow-hidden border-r border-sidebar-border lg:block",
+            collapsed ? "w-14" : "w-56",
+          )}
+        >
+          <SidebarNavigation pathname={pathname} collapsed={collapsed} />
         </aside>
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <header className="flex h-16 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 sm:px-4">
-            <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <header className="flex h-16 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4 sm:px-8 xl:px-10">
+            <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="hidden lg:inline-flex"
+                aria-controls="desktop-navigation"
+                aria-expanded={!collapsed}
+                aria-label={t(collapsed ? "Expand navigation" : "Collapse navigation")}
+                onClick={() => setCollapsed(!collapsed)}
+              >
+                <RiSideBarLine className="size-4" />
+              </Button>
               <Dialog.Root open={mobileNavigationOpen} onOpenChange={setMobileNavigationOpen}>
                 <Dialog.Trigger asChild>
                   <Button
@@ -159,8 +256,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                   </Dialog.Content>
                 </Dialog.Portal>
               </Dialog.Root>
-              <ActiveIcon className="size-5 shrink-0 text-muted-foreground" />
-              <span className="truncate text-xs font-medium">{t(activeItem.labelKey)}</span>
+              <Breadcrumb pathname={pathname} />
             </div>
             <div className="flex shrink-0 items-center gap-1">
               <LanguageSwitcher />
@@ -192,7 +288,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               </DropdownMenu>
             </div>
           </header>
-          <main className="flex-1 overflow-auto px-4 pb-6 pt-4 sm:px-6">{children}</main>
+          <main className="min-w-0 flex-1 overflow-auto bg-muted/20">
+            <div className="mx-auto w-full min-w-0 max-w-[1600px] px-4 py-6 sm:px-8 sm:py-8 xl:px-10">{children}</div>
+          </main>
         </div>
       </div>
     </AuthGuard>

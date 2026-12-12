@@ -79,6 +79,12 @@
   "Delete": "Delete",
   "Copy Name": "Copy Name",
   "Copy YAML": "Copy YAML",
+  "Tenant Console service is unavailable": "Tenant Console service is unavailable",
+  "Command copied": "Command copied",
+  "Copy command": "Copy command",
+  "From the cluster network": "From the cluster network",
+  "From your computer": "From your computer",
+  "Run this command in a terminal and keep it running before opening the local Console.": "Run this command in a terminal and keep it running before opening the local Console.",
   "Open Console": "Open Console",
   "Name copied": "Name copied",
   "YAML copied": "YAML copied",
@@ -264,5 +270,12 @@
   "Open Raw YAML": "Open Raw YAML",
   "Do not run as Root": "Do not run as Root",
   "Default": "Default",
-  "Loading...": "Loading..."
+  "Loading...": "Loading...",
+  "Clear filters": "Clear filters",
+  "Retry": "Retry",
+  "Actions for {name}": "Actions for {name}",
+  "Breadcrumb": "Breadcrumb",
+  "Expand navigation": "Expand navigation",
+  "Collapse navigation": "Collapse navigation",
+  "Delete Tenant": "Delete Tenant"
 }
