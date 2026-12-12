@@ -26,6 +26,14 @@ All notable changes to RustFS Operator are documented in this file. The format i
 
 - The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
 
+### Changed
+
+- The Operator Console uses the RustFS theme and navigation, with namespace and state filters, mobile tenant cards, and tenant-specific deletion confirmations. The tenant menu includes instructions for opening a cluster-internal Console from a local browser.
+
+### Fixed
+
+- The Console preserves user and group IDs entered in scientific notation when creating or editing a tenant.
+
 ## [0.0.9]
 
 ### Added
