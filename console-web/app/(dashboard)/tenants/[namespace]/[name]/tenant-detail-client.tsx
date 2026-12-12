@@ -23,6 +23,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
 import { routes } from "@/lib/routes"
+import { parseSecurityId } from "@/lib/security-context"
 import * as api from "@/lib/api"
 import type {
   TenantDetailsResponse,
@@ -138,18 +139,14 @@ const cleanSecurityContextDirtyFields = (): SecurityContextDirtyFields => ({
   runAsNonRoot: false,
 })
 
-function nullableInteger(value: string): number | null {
-  return value.trim() === "" ? null : Number.parseInt(value, 10)
-}
-
 function buildSecurityContextUpdate(
   form: SecurityContextFormState,
   dirty: SecurityContextDirtyFields,
 ): UpdateSecurityContextRequest {
   const update: UpdateSecurityContextRequest = {}
-  if (dirty.runAsUser) update.runAsUser = nullableInteger(form.runAsUser)
-  if (dirty.runAsGroup) update.runAsGroup = nullableInteger(form.runAsGroup)
-  if (dirty.fsGroup) update.fsGroup = nullableInteger(form.fsGroup)
+  if (dirty.runAsUser) update.runAsUser = parseSecurityId(form.runAsUser)
+  if (dirty.runAsGroup) update.runAsGroup = parseSecurityId(form.runAsGroup)
+  if (dirty.fsGroup) update.fsGroup = parseSecurityId(form.fsGroup)
   if (dirty.runAsNonRoot) {
     update.runAsNonRoot = form.runAsNonRoot === "default" ? null : form.runAsNonRoot === "true"
   }

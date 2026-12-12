@@ -264,6 +264,7 @@
   "Override Pod SecurityContext UID/GID fields (default: 10001/10001/10001). Use YAML mode for seccomp, container, and Pool-level settings. Optional.": "Override Pod SecurityContext UID/GID fields (default: 10001/10001/10001). Use YAML mode for seccomp, container, and Pool-level settings. Optional.",
   "Override Pod SecurityContext UID/GID fields. Use Raw YAML for seccomp, container, and Pool-level settings. Changes apply after Pods are recreated.": "Override Pod SecurityContext UID/GID fields. Use Raw YAML for seccomp, container, and Pool-level settings. Changes apply after Pods are recreated.",
   "SecurityContext updated": "SecurityContext updated",
+  "Security IDs must be whole numbers between 0 and {max}.": "Security IDs must be whole numbers between 0 and {max}.",
   "Failed to load security context": "Failed to load security context",
   "Security defaults are delegated to platform admission. Effective UID/GID and runAsNonRoot values are platform-owned.": "Security defaults are delegated to platform admission. Effective UID/GID and runAsNonRoot values are platform-owned.",
   "Platform-delegated security contexts can only be changed in Raw YAML.": "Platform-delegated security contexts can only be changed in Raw YAML.",
