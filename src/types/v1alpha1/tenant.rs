@@ -29,7 +29,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1 as metav1;
 use kube::{CustomResource, KubeSchema, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Submodules for resource factory methods
 mod helper;
@@ -185,6 +185,11 @@ pub struct TenantSpec {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pull_secret: Option<corev1::LocalObjectReference>,
+
+    /// Annotations for the Pod template of every pool. The operator reserves
+    /// `operator.rustfs.com/tls-hash` for certificate rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_annotations: Option<BTreeMap<String, String>>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_management_policy: Option<k8s::PodManagementPolicy>,

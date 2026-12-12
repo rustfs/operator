@@ -24,6 +24,7 @@ All notable changes to RustFS Operator are documented in this file. The format i
 
 ### Added
 
+- Tenant `spec.podAnnotations` adds custom annotations to the Pod template of every storage pool.
 - The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
 
 ## [0.0.9]

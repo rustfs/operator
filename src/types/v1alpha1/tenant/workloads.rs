@@ -27,7 +27,8 @@ use crate::types::v1alpha1::security_context::{
     security_context_pair_delegates_to_platform,
 };
 use crate::types::v1alpha1::tls::{
-    TLS_SERVER_VOLUME_NAME, TlsPlan, http_probe, mtls_readiness_probe, tcp_probe,
+    TLS_HASH_ANNOTATION, TLS_SERVER_VOLUME_NAME, TlsPlan, http_probe, mtls_readiness_probe,
+    tcp_probe,
 };
 use k8s_openapi::DeepMerge;
 use k8s_openapi::api::apps::v1;
@@ -1770,6 +1771,10 @@ impl Tenant {
             ..Default::default()
         };
 
+        let mut pod_annotations = self.spec.pod_annotations.clone().unwrap_or_default();
+        pod_annotations.remove(TLS_HASH_ANNOTATION);
+        pod_annotations.extend(tls_plan.pod_template_annotations.clone());
+
         Ok(v1::StatefulSet {
             metadata: metav1::ObjectMeta {
                 name: Some(stateful_name(self, pool)),
@@ -1805,8 +1810,7 @@ impl Tenant {
                 template: corev1::PodTemplateSpec {
                     metadata: Some(metav1::ObjectMeta {
                         labels: Some(labels),
-                        annotations: (!tls_plan.pod_template_annotations.is_empty())
-                            .then(|| tls_plan.pod_template_annotations.clone()),
+                        annotations: (!pod_annotations.is_empty()).then_some(pod_annotations),
                         ..Default::default()
                     }),
                     spec: Some(corev1::PodSpec {
@@ -2407,7 +2411,9 @@ mod tests {
     use crate::types::v1alpha1::tenant::{
         OidcConfig, OidcExtraCaCertSecretRef, ReadinessProbeConfig, RpcSecretRef, Tenant,
     };
-    use crate::types::v1alpha1::tls::{SecretKeyReference, TlsPlan, http_probe};
+    use crate::types::v1alpha1::tls::{
+        SecretKeyReference, TLS_HASH_ANNOTATION, TlsPlan, http_probe,
+    };
     use k8s_openapi::api::apps::v1;
     use k8s_openapi::api::core::v1 as corev1;
     use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -3918,6 +3924,71 @@ mod tests {
             Some("true")
         );
         assert_eq!(env_value(container, "CUSTOM_USER_ENV"), Some("kept"));
+    }
+
+    #[test]
+    fn pod_annotations_reach_every_pool_and_preserve_the_tls_hash() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        let mut second_pool = tenant.spec.pools[0].clone();
+        second_pool.name = "pool-1".to_owned();
+        tenant.spec.pools.push(second_pool);
+
+        let runtime_key = "io.kubernetes.cri-o.TrySkipVolumeSELinuxLabel";
+        tenant.spec.pod_annotations = Some(
+            [
+                (runtime_key.to_owned(), "true".to_owned()),
+                (TLS_HASH_ANNOTATION.to_owned(), "user-value".to_owned()),
+            ]
+            .into(),
+        );
+        for pool in &tenant.spec.pools {
+            for (plan, expected_hash) in [
+                (TlsPlan::disabled(), None),
+                (tls_plan("sha256:cert"), Some("sha256:cert")),
+            ] {
+                let sts = tenant.new_statefulset_with_tls_plan(pool, &plan).unwrap();
+                let metadata = sts.spec.unwrap().template.metadata.unwrap();
+                let annotations = metadata.annotations.unwrap();
+                assert_eq!(
+                    annotations.get(runtime_key).map(String::as_str),
+                    Some("true")
+                );
+                assert_eq!(
+                    annotations.get(TLS_HASH_ANNOTATION).map(String::as_str),
+                    expected_hash
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pod_annotations_trigger_updates_on_add_change_and_removal() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        let pool = &tenant.spec.pools[0];
+        let mut current = tenant.new_statefulset(pool).unwrap();
+        let key = "example.com/revision";
+
+        for value in [Some("one"), Some("two"), None] {
+            tenant.spec.pod_annotations = value.map(|v| [(key.to_owned(), v.to_owned())].into());
+            assert!(tenant.statefulset_needs_update(&current, pool).unwrap());
+            current = tenant.new_statefulset(pool).unwrap();
+            let metadata = current
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .metadata
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                metadata.annotations.as_ref().map(|a| a[key].as_str()),
+                value
+            );
+            assert!(!tenant.statefulset_needs_update(&current, pool).unwrap());
+        }
+
+        tenant.spec.pod_annotations = Some(Default::default());
+        assert!(!tenant.statefulset_needs_update(&current, pool).unwrap());
     }
 
     #[test]
