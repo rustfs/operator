@@ -783,8 +783,16 @@ spec:
     io.kubernetes.cri-o.TrySkipVolumeSELinuxLabel: "true"
 ```
 
-Updating or removing an entry updates each StatefulSet's Pod template.
-Pod replacement follows the StatefulSet's update strategy.
+If you previously patched a pool StatefulSet by hand, copy the annotation's
+current key and string value into `spec.podAnnotations` on the Tenant. The
+Operator adopts a matching value without changing that pool's Pod template.
+Manage subsequent changes and removals on the Tenant, including removal of the
+last entry. Other annotations added directly to the template remain in place.
+
+Pod replacement follows the StatefulSet's update strategy. Removing a key still
+shared with a previous writer uses a separate update. If the same Tenant change
+also updates the image or another Pod template field, the affected StatefulSet
+can receive two template revisions.
 
 #### Readiness probe timing
 
