@@ -27,6 +27,10 @@ All notable changes to RustFS Operator are documented in this file. The format i
 - Tenant `spec.podAnnotations` adds custom annotations to the Pod template of every storage pool.
 - The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
 
+### Fixed
+
+- The bundled Grafana dashboard update filters RustFS metrics in the main dashboard, including bucket usage, by the selected storage cluster. A Grafana instance that monitors several RustFS clusters no longer mixes their RustFS metrics in one panel. The [chart README](deploy/rustfs-operator/README.md#grafana-dashboard-configuration) describes the required cluster ID label and recording rules. The dashboards are vendored from RustFS revision `7d8ba20`.
+
 ## [0.0.9]
 
 ### Added
