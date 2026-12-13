@@ -32,6 +32,13 @@ dashboard:
     grafana_dashboard: "1"
   # Annotations applied to every dashboard ConfigMap.
   annotations: {}
+  # Recording rules required by the main dashboard. Needs the Prometheus Operator CRDs.
+  # Independent of dashboard.enabled and operator.prometheusRule.
+  prometheusRule:
+    enabled: false
+    # Labels matched by the Prometheus ruleSelector.
+    labels: {}
+    annotations: {}
 
 # Operator deployment configuration
 operator:

@@ -61,6 +61,30 @@
             "type": "string"
           },
           "description": "Annotations applied to every dashboard ConfigMap."
+        },
+        "prometheusRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a PrometheusRule with the storage recording rules required by the main dashboard."
+            },
+            "labels": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Additional labels used by the Prometheus ruleSelector to discover the PrometheusRule."
+            },
+            "annotations": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Annotations applied to the storage PrometheusRule."
+            }
+          }
         }
       }
     },

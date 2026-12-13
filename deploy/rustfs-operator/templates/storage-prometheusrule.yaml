@@ -1,0 +1,19 @@
+{{- if (.Values.dashboard.prometheusRule).enabled -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ printf "%s-storage" (include "rustfs-operator.fullname" . | trunc 55 | trimSuffix "-") }}
+  namespace: {{ include "rustfs-operator.namespace" . }}
+  labels:
+    {{- include "rustfs-operator.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage-rules
+    {{- with .Values.dashboard.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.dashboard.prometheusRule.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- .Files.Get "prometheus-rules/rustfs-storage.yml" | trimSuffix "\n" | nindent 2 }}
+{{- end }}
