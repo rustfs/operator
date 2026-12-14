@@ -23,7 +23,11 @@ pub const DRIVER_NAME: &str = "rustfs.objectstorage.k8s.io";
 
 #[derive(Debug, Clone)]
 pub struct BackendParameters {
+    /// RustFS endpoint the driver uses for admin API calls.
     pub endpoint: String,
+    /// Optional S3 endpoint handed to clients in BucketAccess credentials.
+    /// Defaults to `endpoint` when unset.
+    pub public_endpoint: Option<String>,
     pub object_store_user_secret_name: String,
     pub object_store_user_secret_namespace: String,
     pub region: String,
@@ -86,6 +90,7 @@ impl BackendParameters {
 
         Ok(Self {
             endpoint: required(map, "endpoint")?,
+            public_endpoint: optional(map, "publicEndpoint"),
             object_store_user_secret_name: required(map, "objectStoreUserSecretName")?,
             object_store_user_secret_namespace: required(map, "objectStoreUserSecretNamespace")?,
             region: optional(map, "region").unwrap_or_else(|| "us-east-1".to_string()),
@@ -97,6 +102,11 @@ impl BackendParameters {
             preferred_access_key: optional(map, "preferredAccessKey")
                 .or_else(|| optional(map, "accessKey")),
         })
+    }
+
+    /// S3 endpoint written into BucketAccess credentials.
+    pub fn client_endpoint(&self) -> &str {
+        self.public_endpoint.as_deref().unwrap_or(&self.endpoint)
     }
 
     /// Buckets to create (excludes `*`). Primary bucket_id is the first entry.
@@ -227,5 +237,24 @@ mod tests {
 
         assert_eq!(backend_id(&a), backend_id(&a));
         assert_ne!(backend_id(&a), backend_id(&b));
+    }
+
+    #[test]
+    fn public_endpoint_overrides_client_endpoint_only() {
+        let unset = BackendParameters::from_map(&base_map()).unwrap();
+        assert_eq!(unset.public_endpoint, None);
+        assert_eq!(unset.client_endpoint(), "http://rustfs");
+
+        let mut map = base_map();
+        map.insert("publicEndpoint".into(), "https://s3.example.com".into());
+        let set = BackendParameters::from_map(&map).unwrap();
+        assert_eq!(set.endpoint, "http://rustfs");
+        assert_eq!(set.client_endpoint(), "https://s3.example.com");
+        // Ownership records stay keyed on the admin endpoint.
+        assert_eq!(backend_id(&set), backend_id(&unset));
+
+        map.insert("publicEndpoint".into(), "  ".into());
+        let blank = BackendParameters::from_map(&map).unwrap();
+        assert_eq!(blank.client_endpoint(), "http://rustfs");
     }
 }

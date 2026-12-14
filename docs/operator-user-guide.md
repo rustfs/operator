@@ -1611,7 +1611,10 @@ sidecar; `Secrets`/`ConfigMaps` for the driver's credential and ownership record
 3. Create a `BucketClass` and `BucketAccessClass` with `driverName: rustfs.objectstorage.k8s.io`
    and `authenticationType: Key` (the only mode this driver supports), pointing `endpoint` /
    `objectStoreUserSecretName` / `objectStoreUserSecretNamespace` at a Tenant's S3 endpoint and
-   an admin credentials Secret. Then create a `BucketClaim` and a `BucketAccess` referencing it,
+   an admin credentials Secret. The driver calls the RustFS admin API at `endpoint`, so it must
+   reach the admin paths (typically the in-cluster Service). If clients use another S3 endpoint,
+   such as a public HTTPS ingress that blocks the admin API, set `publicEndpoint` on the
+   `BucketAccessClass`: it is written into the credentials instead of `endpoint`. Then create a `BucketClaim` and a `BucketAccess` referencing it,
    with an explicit `spec.protocol: S3` — `objectstorage-sidecar` v0.2.2 copies this field
    verbatim into the generated credentials and does not implement the CRD's documented
    fallback to the bucket's supported protocols, so an omitted value produces an empty
@@ -1630,7 +1633,7 @@ sidecar; `Secrets`/`ConfigMaps` for the driver's credential and ownership record
        "bucketName": "<the provisioned S3 bucket name>",
        "authenticationType": "Key",
        "secretS3": {
-         "endpoint": "<the BucketClass's endpoint parameter>",
+         "endpoint": "<the BucketAccessClass's publicEndpoint, or endpoint when unset>",
          "region": "<the BucketClass's region parameter>",
          "accessKeyID": "<S3 access key>",
          "accessSecretKey": "<S3 secret key>"

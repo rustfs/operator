@@ -42,7 +42,11 @@ driverName: rustfs.objectstorage.k8s.io
 # it rejects IAM-style BucketAccessClasses.
 authenticationType: Key
 parameters:
+  # Used by the driver for admin calls (users, policies).
   endpoint: "http://my-tenant-hl.rustfs-tenant.svc.cluster.local:9000"
+  # Optional: S3 endpoint written into the BucketAccess credentials instead of
+  # `endpoint`, e.g. a public HTTPS ingress that does not expose the admin API.
+  # publicEndpoint: "https://s3.example.com"
   objectStoreUserSecretName: my-tenant-admin-creds
   objectStoreUserSecretNamespace: rustfs-tenant
   region: us-east-1
@@ -86,7 +90,7 @@ spec:
 #       "bucketName": "<the provisioned S3 bucket name>",
 #       "authenticationType": "Key",
 #       "secretS3": {
-#         "endpoint": "<the BucketClass's endpoint parameter>",
+#         "endpoint": "<the BucketAccessClass's publicEndpoint, or endpoint when unset>",
 #         "region": "<the BucketClass's region parameter>",
 #         "accessKeyID": "<S3 access key>",
 #         "accessSecretKey": "<S3 secret key>"
