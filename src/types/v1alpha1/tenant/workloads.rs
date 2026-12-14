@@ -27,7 +27,8 @@ use crate::types::v1alpha1::security_context::{
     security_context_pair_delegates_to_platform,
 };
 use crate::types::v1alpha1::tls::{
-    TLS_SERVER_VOLUME_NAME, TlsPlan, http_probe, mtls_readiness_probe, tcp_probe,
+    TLS_HASH_ANNOTATION, TLS_SERVER_VOLUME_NAME, TlsPlan, http_probe, mtls_readiness_probe,
+    tcp_probe,
 };
 use k8s_openapi::DeepMerge;
 use k8s_openapi::api::apps::v1;
@@ -53,8 +54,44 @@ const DEFAULT_FS_GROUP: i64 = 10001;
 const LAST_TOKIO_IO_URING_BETA: u32 = 8;
 pub const RUNTIME_DEFAULT_IMAGE_ACK_ANNOTATION: &str =
     "operator.rustfs.com/runtime-default-image-ack";
+
 // Kubernetes caps Localhost AppArmor names at PATH_MAX - 1 bytes.
 const MAX_APP_ARMOR_LOCALHOST_PROFILE_LENGTH: usize = 4095;
+
+/// Pod template annotation keys claimed by our SSA manager and by other writers.
+pub(crate) fn pod_annotation_owners(sts: &v1::StatefulSet) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    let mut operator = BTreeSet::new();
+    let mut others = BTreeSet::new();
+    for entry in sts
+        .metadata
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter(|e| e.subresource.is_none())
+    {
+        let Some(fields) = entry
+            .fields_v1
+            .as_ref()
+            .and_then(|fields| {
+                fields
+                    .0
+                    .pointer("/f:spec/f:template/f:metadata/f:annotations")
+            })
+            .and_then(|fields| fields.as_object())
+        else {
+            continue;
+        };
+        let owners = if entry.manager.as_deref() == Some("rustfs-operator")
+            && entry.operation.as_deref() == Some("Apply")
+        {
+            &mut operator
+        } else {
+            &mut others
+        };
+        owners.extend(fields.keys().filter_map(|key| key.strip_prefix("f:")));
+    }
+    (operator, others)
+}
 
 pub(crate) fn uses_unpartitioned_rolling_update(
     strategy: Option<&v1::StatefulSetUpdateStrategy>,
@@ -1770,6 +1807,10 @@ impl Tenant {
             ..Default::default()
         };
 
+        let mut pod_annotations = self.spec.pod_annotations.clone().unwrap_or_default();
+        pod_annotations.remove(TLS_HASH_ANNOTATION);
+        pod_annotations.extend(tls_plan.pod_template_annotations.clone());
+
         Ok(v1::StatefulSet {
             metadata: metav1::ObjectMeta {
                 name: Some(stateful_name(self, pool)),
@@ -1805,8 +1846,7 @@ impl Tenant {
                 template: corev1::PodTemplateSpec {
                     metadata: Some(metav1::ObjectMeta {
                         labels: Some(labels),
-                        annotations: (!tls_plan.pod_template_annotations.is_empty())
-                            .then(|| tls_plan.pod_template_annotations.clone()),
+                        annotations: (!pod_annotations.is_empty()).then_some(pod_annotations),
                         ..Default::default()
                     }),
                     spec: Some(corev1::PodSpec {
@@ -1930,16 +1970,32 @@ impl Tenant {
             return Ok(true);
         }
 
-        // Check if pod template annotations changed (TLS hash rollout lives here).
-        if existing_template
+        let live_annotations = existing_template
             .metadata
             .as_ref()
-            .and_then(|m| m.annotations.as_ref())
-            != desired_template
-                .metadata
-                .as_ref()
-                .and_then(|m| m.annotations.as_ref())
-        {
+            .and_then(|m| m.annotations.as_ref());
+        let desired_annotations = desired_template
+            .metadata
+            .as_ref()
+            .and_then(|m| m.annotations.as_ref());
+        let (owned, _) = pod_annotation_owners(existing);
+        // Claim declared keys even when a manual patch already set the requested value.
+        // Unrelated annotations can be managed independently on the same template.
+        let annotations_changed = if existing.metadata.managed_fields.is_some() {
+            desired_annotations
+                .into_iter()
+                .flatten()
+                .any(|(key, value)| {
+                    live_annotations.and_then(|live| live.get(key)) != Some(value)
+                        || !owned.contains(key.as_str())
+                })
+                || owned.iter().any(|key| {
+                    !desired_annotations.is_some_and(|desired| desired.contains_key(*key))
+                })
+        } else {
+            live_annotations != desired_annotations
+        };
+        if annotations_changed {
             return Ok(true);
         }
 
@@ -2407,7 +2463,9 @@ mod tests {
     use crate::types::v1alpha1::tenant::{
         OidcConfig, OidcExtraCaCertSecretRef, ReadinessProbeConfig, RpcSecretRef, Tenant,
     };
-    use crate::types::v1alpha1::tls::{SecretKeyReference, TlsPlan, http_probe};
+    use crate::types::v1alpha1::tls::{
+        SecretKeyReference, TLS_HASH_ANNOTATION, TlsPlan, http_probe,
+    };
     use k8s_openapi::api::apps::v1;
     use k8s_openapi::api::core::v1 as corev1;
     use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -3918,6 +3976,103 @@ mod tests {
             Some("true")
         );
         assert_eq!(env_value(container, "CUSTOM_USER_ENV"), Some("kept"));
+    }
+
+    #[test]
+    fn pod_annotations_reach_every_pool_and_preserve_the_tls_hash() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        let mut second_pool = tenant.spec.pools[0].clone();
+        second_pool.name = "pool-1".to_owned();
+        tenant.spec.pools.push(second_pool);
+
+        let runtime_key = "io.kubernetes.cri-o.TrySkipVolumeSELinuxLabel";
+        tenant.spec.pod_annotations = Some(
+            [
+                (runtime_key.to_owned(), "true".to_owned()),
+                (TLS_HASH_ANNOTATION.to_owned(), "user-value".to_owned()),
+            ]
+            .into(),
+        );
+        for pool in &tenant.spec.pools {
+            for (plan, expected_hash) in [
+                (TlsPlan::disabled(), None),
+                (tls_plan("sha256:cert"), Some("sha256:cert")),
+            ] {
+                let sts = tenant.new_statefulset_with_tls_plan(pool, &plan).unwrap();
+                let metadata = sts.spec.unwrap().template.metadata.unwrap();
+                let annotations = metadata.annotations.unwrap();
+                assert_eq!(
+                    annotations.get(runtime_key).map(String::as_str),
+                    Some("true")
+                );
+                assert_eq!(
+                    annotations.get(TLS_HASH_ANNOTATION).map(String::as_str),
+                    expected_hash
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pod_annotations_adopt_matching_keys_and_ignore_unrelated_template_annotations() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        let key = "example.com/declared";
+        tenant.spec.pod_annotations = Some([(key.into(), "same".into())].into());
+        let pool = &tenant.spec.pools[0];
+        let mut sts = tenant.new_statefulset(pool).unwrap();
+        sts.spec
+            .as_mut()
+            .unwrap()
+            .template
+            .metadata
+            .as_mut()
+            .unwrap()
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert("example.com/external".into(), "keep".into());
+        let mut manager = serde_json::json!({
+            "manager": "kubectl-patch", "operation": "Update", "fieldsType": "FieldsV1",
+            "fieldsV1": {"f:spec": {"f:template": {"f:metadata": {"f:annotations": {"f:example.com/declared": {}}}}}}
+        });
+        sts.metadata.managed_fields =
+            Some(serde_json::from_value(serde_json::json!([manager])).unwrap());
+        assert!(tenant.statefulset_needs_update(&sts, pool).unwrap());
+        manager["manager"] = "rustfs-operator".into();
+        manager["operation"] = "Apply".into();
+        sts.metadata.managed_fields =
+            Some(serde_json::from_value(serde_json::json!([manager])).unwrap());
+        assert!(!tenant.statefulset_needs_update(&sts, pool).unwrap());
+    }
+
+    #[test]
+    fn pod_annotations_trigger_updates_on_add_change_and_removal() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        let pool = &tenant.spec.pools[0];
+        let mut current = tenant.new_statefulset(pool).unwrap();
+        let key = "example.com/revision";
+
+        for value in [Some("one"), Some("two"), None] {
+            tenant.spec.pod_annotations = value.map(|v| [(key.to_owned(), v.to_owned())].into());
+            assert!(tenant.statefulset_needs_update(&current, pool).unwrap());
+            current = tenant.new_statefulset(pool).unwrap();
+            let metadata = current
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .metadata
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                metadata.annotations.as_ref().map(|a| a[key].as_str()),
+                value
+            );
+            assert!(!tenant.statefulset_needs_update(&current, pool).unwrap());
+        }
+
+        tenant.spec.pod_annotations = Some(Default::default());
+        assert!(!tenant.statefulset_needs_update(&current, pool).unwrap());
     }
 
     #[test]

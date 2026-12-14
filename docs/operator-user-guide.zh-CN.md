@@ -602,6 +602,7 @@ ConfigMap 更新投射到 Pod。需要让更新进入运行中的 Pod 时，请�
 | `priorityClassName` | Tenant 级 PriorityClass。 |
 | `lifecycle` | Kubernetes 容器 lifecycle hook。 |
 | `podManagementPolicy` | StatefulSet pod management policy。 |
+| `podAnnotations` | 写入每个存储池 Pod 模板的注解，值为字符串。Operator 保留 `operator.rustfs.com/tls-hash` 用于证书更新。 |
 | `podDeletionPolicyWhenNodeIsDown` | 节点 NotReady/Unknown 时的 Pod 删除策略。 |
 | `disablePodDisruptionBudget` | 设为 `true` 时不再为各 Pool 创建 PodDisruptionBudget，并删除 Operator 已创建的 PodDisruptionBudget。 |
 | `securityContext` | 所有 RustFS Pool 的 Pod SecurityContext 覆盖。 |
@@ -617,6 +618,8 @@ capabilities，满足 Kubernetes Pod Security `restricted` 对应要求。显式
 `runAsUser: 0` 和 `runAsNonRoot: false` 时仍允许运行，但 Operator 会输出警告；
 UID 0 场景未设置 `runAsNonRoot` 时也会推导为 `false`。建议迁移到非零 UID；
 root 工作负载不能用于 `restricted` namespace。
+
+如果已手动给 StatefulSet 的 Pod 模板添加注解，请将同名注解和当前字符串值写入 Tenant 的 `spec.podAnnotations`。值相同的存储池可以直接交给 Operator 管理，无需重建 Pod。之后在 Tenant 中修改或删除该注解即可，模板上的其他自定义注解会保留。如果在同一次修改中更新镜像并删除仍由双方管理的注解，该存储池的 Pod 模板可能更新两次。
 
 在 OpenShift 上，应在 Pool 级使用显式空对象，把运行身份和容器安全设置交给
 namespace SCC；该契约与 MinIO Operator 保持一致：

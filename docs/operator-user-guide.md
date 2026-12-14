@@ -642,6 +642,7 @@ Useful Tenant-level fields:
 | `priorityClassName` | Tenant-level priority class. |
 | `lifecycle` | Kubernetes container lifecycle hooks. |
 | `readinessProbe` | Optional readiness timing overrides for every RustFS Pool. |
+| `podAnnotations` | String annotations for the Pod template of every Pool. The Operator reserves `operator.rustfs.com/tls-hash` for certificate rotation. |
 | `podManagementPolicy` | StatefulSet pod management policy. |
 | `podDeletionPolicyWhenNodeIsDown` | Node-down pod deletion behavior. |
 | `disablePodDisruptionBudget` | Set to `true` to stop creating per-pool PodDisruptionBudgets and delete the ones the operator created. |
@@ -768,6 +769,30 @@ Multi-pool Tenants cannot contain a single-node single-disk pool. The Operator r
 - `DeleteBothStatefulSetAndDeploymentPod`: Longhorn-compatible force delete for both StatefulSet and Deployment pods.
 
 Force deletion can have data consistency implications. Use it only when the storage backend and operational procedure are designed for that failure mode. Force deletion requires the Node object to be deleted or marked with an effective `node.kubernetes.io/out-of-service` taint that the target Pod does not tolerate, so volume detach fencing is explicit. Before using force policies, confirm the node is powered off or otherwise isolated; deleting the Node object is treated as that operational assertion.
+
+#### Pod annotations
+
+Set `spec.podAnnotations` on the Tenant to configure the Pods in every Pool.
+For example, on CRI-O nodes that allow the following annotation, CRI-O can skip
+recursive SELinux relabeling when the root of a mounted volume already has the
+expected label. This can reduce container creation time on volumes with many files.
+
+```yaml
+spec:
+  podAnnotations:
+    io.kubernetes.cri-o.TrySkipVolumeSELinuxLabel: "true"
+```
+
+If you previously patched a pool StatefulSet by hand, copy the annotation's
+current key and string value into `spec.podAnnotations` on the Tenant. The
+Operator adopts a matching value without changing that pool's Pod template.
+Manage subsequent changes and removals on the Tenant, including removal of the
+last entry. Other annotations added directly to the template remain in place.
+
+Pod replacement follows the StatefulSet's update strategy. Removing a key still
+shared with a previous writer uses a separate update. If the same Tenant change
+also updates the image or another Pod template field, the affected StatefulSet
+can receive two template revisions.
 
 #### Readiness probe timing
 

@@ -29,7 +29,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1 as metav1;
 use kube::{CustomResource, KubeSchema, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Submodules for resource factory methods
 mod helper;
@@ -38,6 +38,7 @@ mod services;
 mod workloads;
 
 pub use workloads::RUNTIME_DEFAULT_IMAGE_ACK_ANNOTATION;
+pub(crate) use workloads::pod_annotation_owners;
 pub(crate) use workloads::uses_unpartitioned_rolling_update;
 
 pub(crate) const MAX_TENANT_POOLS: u32 = 32;
@@ -185,6 +186,11 @@ pub struct TenantSpec {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pull_secret: Option<corev1::LocalObjectReference>,
+
+    /// Annotations for the Pod template of every pool. The operator reserves
+    /// `operator.rustfs.com/tls-hash` for certificate rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_annotations: Option<BTreeMap<String, String>>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_management_policy: Option<k8s::PodManagementPolicy>,

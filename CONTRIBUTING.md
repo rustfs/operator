@@ -86,7 +86,7 @@ Optional quick compile (not a separate `make` target):
 cargo check --all-targets
 ```
 
-The readiness field-management and rollout tests use a real Kubernetes API and
+The readiness and Pod annotation field-management tests and the rollout test use a real Kubernetes API and
 are ignored by default. Run them against a disposable cluster with the current
 Tenant CRD:
 
@@ -96,13 +96,14 @@ export KUBECONFIG=/tmp/rustfs-readiness.kubeconfig
 export RUSTFS_READINESS_TEST_CONTEXT=kind-rustfs-readiness
 kubectl --context "$RUSTFS_READINESS_TEST_CONTEXT" apply --server-side -f deploy/rustfs-operator/crds/tenant-crd.yaml
 cargo test --lib readiness_ssa_live_preserves_values_ownership_and_external_fields -- --ignored
+cargo test --lib pod_annotations_live_adopt_change_and_remove_manual_keys -- --ignored
 docker pull python:3.12-slim
 kind load docker-image python:3.12-slim --name rustfs-readiness
 cargo test --lib readiness_rollout_live_updates_complete_templates -- --ignored
 kind delete cluster --name rustfs-readiness
 ```
 
-Both tests create and delete isolated namespaces. The field-management test uses
+These tests create and delete isolated namespaces. The field-management test uses
 zero-replica StatefulSets and checks
 readiness timing ownership, manual configuration migration, and preservation of
 external rollout policies and unrelated field ownership.

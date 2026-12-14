@@ -159,6 +159,9 @@ The following table lists the configurable parameters of the RustFS Operator cha
 | `dashboard.namespace` | Dashboard ConfigMap namespace; empty uses the operator namespace | `""` |
 | `dashboard.additionalLabels` | Labels used by a Grafana sidecar to discover dashboard ConfigMaps | `{grafana_dashboard: "1"}` |
 | `dashboard.annotations` | Annotations applied to every dashboard ConfigMap | `{}` |
+| `dashboard.prometheusRule.enabled` | Create a PrometheusRule with the storage recording rules required by the main dashboard | `false` |
+| `dashboard.prometheusRule.labels` | Labels matched by the Prometheus `ruleSelector` | `{}` |
+| `dashboard.prometheusRule.annotations` | Annotations applied to the storage PrometheusRule | `{}` |
 
 The bundled dashboards require a Prometheus data source containing RustFS metrics.
 The default `grafana_dashboard: "1"` label matches the dashboard sidecar defaults
@@ -166,6 +169,45 @@ used by `kube-prometheus-stack`. When a Grafana sidecar only watches its own
 namespace, set `dashboard.namespace` to that namespace or configure the sidecar
 to search the Operator release namespace. The target namespace must already
 exist and the Helm installer must be authorized to create ConfigMaps there.
+
+The main RustFS dashboard (`rustfs.json`) filters by storage cluster and has two
+additional requirements:
+
+- **Cluster ID label:** All nodes in a RustFS cluster must share a stable
+  `rustfs.cluster.id` resource attribute that is unique to that cluster, and the
+  metrics pipeline must expose it as the Prometheus label `rustfs_cluster_id`.
+  In the OpenTelemetry Collector's Prometheus exporter, set
+  `resource_to_telemetry_conversion.enabled: true`.
+- **Recording rules:** Prometheus must load
+  [`rustfs-storage.yml`](https://github.com/rustfs/rustfs/blob/7d8ba2031224b3089eeded67a0d5bf4e60069d3e/.docker/observability/prometheus-rules/rustfs-storage.yml).
+  The **Storage cluster** dropdown reads from its `rustfs:storage_snapshot:fresh`
+  rule. Without that rule, the dropdown can be empty even when Prometheus has
+  RustFS metrics. The chart can install these rules, as described below.
+
+Set the cluster ID for every node through the Tenant's `spec.env`:
+
+```yaml
+spec:
+  env:
+    - name: OTEL_RESOURCE_ATTRIBUTES
+      value: "rustfs.cluster.id=production-a"
+```
+
+See the [upstream configuration guide](https://github.com/rustfs/rustfs/blob/7d8ba2031224b3089eeded67a0d5bf4e60069d3e/docs/operations/storage-metrics.md#configure-the-pipeline)
+for the full pipeline configuration.
+
+The chart bundles the recording rules from the same RustFS revision as the
+dashboards. With Prometheus Operator, install them as a `PrometheusRule` in the
+operator namespace:
+
+```yaml
+dashboard:
+  prometheusRule:
+    enabled: true
+```
+
+The rules are independent of `dashboard.enabled`, so they can be installed when the dashboards are managed separately. They are also separate from
+`operator.prometheusRule.enabled`, which only creates operator and tenant alerts.
 
 To group the dashboards in a Grafana folder, use the annotation key configured
 in the Grafana chart's `sidecar.dashboards.folderAnnotation`. For example, if

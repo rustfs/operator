@@ -289,6 +289,100 @@ async fn timing_conflicts_retry_the_identical_complete_template_with_force() {
     }
 }
 
+#[test]
+fn only_conflicts_on_explicit_user_annotation_keys_are_reclaimable() {
+    let mut tenant = crate::tests::create_test_tenant(None, None);
+    let key = "example.com/opt.in";
+    tenant.spec.pod_annotations = Some(
+        [
+            (key.to_owned(), "yes".to_owned()),
+            (TLS_HASH_ANNOTATION.to_owned(), "ignored".to_owned()),
+        ]
+        .into(),
+    );
+    let cause = |key: &str| {
+        serde_json::from_value::<StatusCause>(field_manager_conflict(
+            &format!(".spec.template.metadata.annotations.{key}"),
+            "kubectl-patch",
+        ))
+        .unwrap()
+    };
+    assert!(reclaimable_conflicts(&[cause(key)], &tenant));
+    for other in [
+        "example.com/opt",
+        "example.com/opt.in.extra",
+        TLS_HASH_ANNOTATION,
+    ] {
+        assert!(!reclaimable_conflicts(&[cause(key), cause(other)], &tenant));
+    }
+}
+
+#[tokio::test]
+async fn shared_pod_annotation_cleanup_uses_the_applied_version_and_can_retry() {
+    let (tenant, mut existing, desired) = fixture();
+    let key = "example.com/shared";
+    let external = "example.com/external";
+    let meta = existing
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .metadata
+        .as_mut()
+        .unwrap();
+    meta.annotations = Some([(key.into(), "old".into()), (external.into(), "keep".into())].into());
+    let owner = |manager, operation, keys| {
+        json!({
+            "manager": manager, "operation": operation, "apiVersion": "apps/v1", "fieldsType": "FieldsV1",
+            "fieldsV1": {"f:spec": {"f:template": {"f:metadata": {"f:annotations": keys}}}}
+        })
+    };
+    existing.metadata.managed_fields = Some(
+        serde_json::from_value(json!([
+            owner(
+                "rustfs-operator",
+                "Apply",
+                json!({"f:example.com/shared": {}})
+            ),
+            owner(
+                "kubectl-patch",
+                "Update",
+                json!({"f:example.com/shared": {}, "f:example.com/external": {}})
+            )
+        ]))
+        .unwrap(),
+    );
+    for retry in [false, true] {
+        let result = if retry {
+            successful_response(desired.clone(), "43")
+        } else {
+            api_failure(409)
+        };
+        let (ctx, requests) =
+            mock_context(vec![successful_response(existing.clone(), "42"), result]);
+        assert_eq!(
+            apply_statefulset(&ctx, &tenant, "default", &existing, desired.clone())
+                .await
+                .is_ok(),
+            retry
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].body["spec"]["template"]["metadata"]["annotations"],
+            json!({key: "old"})
+        );
+        assert_eq!(
+            requests[1].body,
+            json!({
+                "metadata": {"uid": "statefulset-uid", "resourceVersion": "42"},
+                "spec": {"template": {"metadata": {"annotations": {key: null}}}}
+            })
+        );
+        existing.metadata.resource_version = Some("42".into());
+    }
+}
+
 #[tokio::test]
 async fn conflicts_outside_readiness_timing_never_force_or_partially_update() {
     let unrelated_fields = [
@@ -949,6 +1043,88 @@ async fn live_force_retry_preserves_concurrent_change(
 #[tokio::test]
 #[ignore = "requires RUSTFS_READINESS_TEST_CONTEXT and the Tenant CRD; run explicitly"]
 async fn readiness_ssa_live_preserves_values_ownership_and_external_fields() {
+    with_live_namespace(run_live_scenario).await;
+}
+
+#[tokio::test]
+#[ignore = "requires RUSTFS_READINESS_TEST_CONTEXT and the Tenant CRD; run explicitly"]
+async fn pod_annotations_live_adopt_change_and_remove_manual_keys() {
+    with_live_namespace(async |client, namespace| {
+        let tenants: Api<Tenant> = Api::namespaced(client.clone(), namespace);
+        let sets: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
+        let ctx = Context::new(client);
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.metadata.uid = None;
+        tenant.metadata.namespace = Some(namespace.to_string());
+        let mut tenant = tenants
+            .create(&PostParams::default(), &tenant)
+            .await
+            .unwrap();
+        let existing = ctx.apply(&live_desired(&tenant), namespace).await.unwrap();
+        let key = "io.kubernetes.cri-o.TrySkipVolumeSELinuxLabel";
+        let shared = "example.com/shared";
+        let external = "example.com/external";
+        let manual = json!({"spec":{"template":{"metadata":{"annotations":{
+            key: "true", shared: "old", external: "keep"
+        }}}}});
+        let mut existing = sets
+            .patch(
+                &existing.name_any(),
+                &PatchParams {
+                    field_manager: Some("kubectl-patch".into()),
+                    ..Default::default()
+                },
+                &Patch::Merge(manual),
+            )
+            .await
+            .unwrap();
+        let generation = existing.metadata.generation;
+
+        for configured in [
+            json!({key: "true", shared: "old"}),
+            json!({key: "true"}),
+            json!({key: "false"}),
+            Value::Null,
+        ] {
+            tenant.spec.pod_annotations = serde_json::from_value(configured.clone()).unwrap();
+            tenant = tenants
+                .replace(&tenant.name(), &PostParams::default(), &tenant)
+                .await
+                .unwrap();
+            existing = live_apply_with_status_retries(&ctx, &tenant, namespace, &sets, &existing)
+                .await
+                .unwrap();
+            let annotations = existing
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .metadata
+                .as_ref()
+                .unwrap()
+                .annotations
+                .as_ref()
+                .unwrap();
+            let (ours, others) = pod_annotation_owners(&existing);
+            for name in [key, shared] {
+                assert_eq!(
+                    annotations.get(name).map(String::as_str),
+                    configured[name].as_str()
+                );
+                assert_eq!(ours.contains(name), !configured[name].is_null());
+            }
+            assert_eq!(annotations[external], "keep");
+            assert!(others.contains(external) && !ours.contains(external));
+            if configured.get(shared).is_some() {
+                assert_eq!(existing.metadata.generation, generation);
+                assert!(others.contains(shared) && others.contains(key));
+            }
+        }
+    })
+    .await;
+}
+
+async fn with_live_namespace(scenario: impl AsyncFnOnce(Client, &str)) {
     crate::install_rustls_crypto_provider();
     let context = std::env::var("RUSTFS_READINESS_TEST_CONTEXT")
         .expect("set RUSTFS_READINESS_TEST_CONTEXT to a disposable Kubernetes context");
@@ -975,7 +1151,7 @@ async fn readiness_ssa_live_preserves_values_ownership_and_external_fields() {
         .await
         .expect("isolated test namespace should create")
         .name_any();
-    let result = AssertUnwindSafe(run_live_scenario(client, &namespace))
+    let result = AssertUnwindSafe(scenario(client, &namespace))
         .catch_unwind()
         .await;
     let cleanup = namespaces

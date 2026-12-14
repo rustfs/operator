@@ -2049,6 +2049,14 @@ spec:
                     - name
                     type: object
                 type: object
+              podAnnotations:
+                additionalProperties:
+                  type: string
+                description: |-
+                  Annotations for the Pod template of every pool. The operator reserves
+                  `operator.rustfs.com/tls-hash` for certificate rotation.
+                nullable: true
+                type: object
               podDeletionPolicyWhenNodeIsDown:
                 description: |-
                   Controls how the operator handles Pods when the node hosting them is down (NotReady/Unknown).
