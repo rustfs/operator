@@ -35,7 +35,8 @@ All notable changes to RustFS Operator are documented in this file. The format i
 ### Fixed
 
 - The bundled Grafana dashboard update filters RustFS metrics in the main dashboard, including bucket usage, by the selected storage cluster. A Grafana instance that monitors several RustFS clusters no longer mixes their RustFS metrics in one panel. The [chart README](deploy/rustfs-operator/README.md#grafana-dashboard-configuration) describes the required cluster ID label and recording rules. The dashboards are vendored from RustFS revision `7d8ba20`.
-- The Console preserves user and group IDs entered in scientific notation when creating or editing a tenant.
+- The Console preserves user and group IDs entered in scientific notation and treats whitespace-only input as an unset ID when creating or editing a tenant.
+- The standalone nginx Console frontend preserves the forwarded port when redirecting to the login page.
 
 ## [0.0.9]
 

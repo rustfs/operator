@@ -6,7 +6,8 @@ import i18next from "i18next"
 // PodSecurityContextOverride uses the same inclusive limit for UID, GID, and fsGroup.
 const MAX_SECURITY_ID = 2_147_483_647
 
-export function parseSecurityId(value: string): number | null {
+export function parseSecurityId(input: string): number | null {
+  const value = input.trim()
   if (value === "") return null
 
   const id = Number(value)

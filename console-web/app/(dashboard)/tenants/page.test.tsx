@@ -17,6 +17,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import * as api from "@/lib/api"
+import i18n from "@/lib/i18n"
 import TenantsListPage from "./page"
 
 type LinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; prefetch?: boolean }
@@ -33,13 +34,6 @@ vi.mock("next/link", () => ({
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: navigation.push }),
-}))
-
-vi.mock("react-i18next", () => ({
-  useTranslation: () => ({
-    t: (key: string, options?: { name?: string }) => (options?.name ? key.replace("{name}", options.name) : key),
-    i18n: { resolvedLanguage: "en" },
-  }),
 }))
 
 vi.mock("sonner", () => ({
@@ -65,7 +59,8 @@ describe("TenantsListPage", () => {
     pools: [{ name: "main", servers: 4, volumes_per_server: 1 }],
     created_at: null,
   }
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage("en")
     vi.clearAllMocks()
     vi.mocked(api.listTenants).mockResolvedValue({ tenants: [] })
     vi.mocked(api.listTenantStateCounts).mockResolvedValue({ total: 0 })
@@ -198,6 +193,14 @@ describe("TenantsListPage", () => {
     fireEvent.click(access.getByRole("button", { name: "Close" }))
     await waitFor(() => expect(trigger).toHaveFocus())
     expect(within(table).getByText("http://photos-io.storage.svc:9000")).toBeInTheDocument()
+  })
+
+  it("includes the tenant namespace and name in the Chinese action label", async () => {
+    await i18n.changeLanguage("zh")
+    vi.mocked(api.listTenants).mockResolvedValue({ tenants: [tenant] })
+    render(<TenantsListPage />)
+    const table = await screen.findByRole("table")
+    expect(within(table).getByRole("button", { name: "storage/photos 的操作" })).toBeInTheDocument()
   })
 
   it("allows the row menu to reopen after cancelling a deletion", async () => {
