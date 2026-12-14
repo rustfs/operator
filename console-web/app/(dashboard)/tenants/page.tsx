@@ -5,18 +5,10 @@ import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import {
-  RiAddLine,
-  RiArrowDownSLine,
-  RiDeleteBinLine,
-  RiExternalLinkLine,
-  RiEyeLine,
-  RiFileCopyLine,
-  RiMore2Line,
-  RiPencilLine,
-  RiSearchLine,
-} from "@remixicon/react"
+import { RiAddLine, RiArrowDownSLine, RiSearchLine } from "@remixicon/react"
 import { Page } from "@/components/page"
+import { PageHeader } from "@/components/page-header"
+import { TenantDeleteDialog } from "@/components/tenant-delete-dialog"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -29,14 +21,15 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { TenantResults, type TenantMeta } from "./tenant-results"
+import { getTenantService, tenantServiceUrl } from "@/lib/tenant-services"
 import * as api from "@/lib/api"
-import { ApiError } from "@/lib/api-client"
+import type { ApiError } from "@/lib/api-client"
 import { routes } from "@/lib/routes"
 import { STATUS_THEME } from "@/lib/status-theme"
 import { normalizeTenantLifecycleState } from "@/lib/tenant-state"
-import { parseSizeToBytes, formatBinaryBytes } from "@/lib/utils"
-import type { ServiceInfo, TenantLifecycleState, TenantListItem, TenantStateCountsResponse } from "@/types/api"
+import { cn, parseSizeToBytes, formatBinaryBytes } from "@/lib/utils"
+import type { TenantLifecycleState, TenantListItem, TenantStateCountsResponse } from "@/types/api"
 
 const ALL_NAMESPACES = "__all__"
 const TENANT_STATES: TenantLifecycleState[] = ["Ready", "Reconciling", "Blocked", "Degraded", "NotReady", "Unknown"]
@@ -48,13 +41,6 @@ const EMPTY_STATE_COUNTS: Record<TenantLifecycleState, number> = {
   Degraded: 0,
   NotReady: 0,
   Unknown: 0,
-}
-
-interface TenantMeta {
-  replicas: number | null
-  version: string
-  capacity: string
-  endpoint: string
 }
 
 function makeTenantKey(namespace: string, name: string): string {
@@ -116,14 +102,14 @@ function parseStateCounts(payload: TenantStateCountsResponse): Record<TenantLife
   return result
 }
 
-function extractTotal(payload: TenantStateCountsResponse): number {
+function extractTotal(payload: TenantStateCountsResponse, counts: Record<TenantLifecycleState, number>): number {
   if (typeof payload === "object" && payload != null) {
     const obj = payload as Record<string, unknown>
     if (typeof obj.total === "number" && obj.total >= 0) {
       return Math.trunc(obj.total)
     }
   }
-  return 0
+  return Object.values(counts).reduce((sum, count) => sum + count, 0)
 }
 
 function getVersionFromImage(image: string | null): string {
@@ -133,14 +119,22 @@ function getVersionFromImage(image: string | null): string {
   return image.slice(index + 1)
 }
 
-function buildEndpoint(namespace: string, services: ServiceInfo[]): string {
-  if (services.length === 0) return "-"
-  const service = services[0]
-  if (!service) return "-"
-  const firstPort = service.ports[0]?.port
-  if (firstPort == null) return `${service.name}.${namespace}.svc`
-  const protocol = firstPort === 443 ? "https" : "http"
-  return `${protocol}://${service.name}.${namespace}.svc:${firstPort}`
+function LoadError({ title, message, retry }: { title: string; message: string; retry: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <div
+      role="alert"
+      className="flex flex-wrap items-center justify-between gap-3 border border-destructive/30 bg-destructive/5 p-4 text-sm"
+    >
+      <div>
+        <p className="font-medium">{title}</p>
+        {message && message !== title && <p className="mt-1 break-words text-muted-foreground">{message}</p>}
+      </div>
+      <Button type="button" size="sm" variant="outline" onClick={retry}>
+        {t("Retry")}
+      </Button>
+    </div>
+  )
 }
 
 export default function TenantsListPage() {
@@ -148,49 +142,58 @@ export default function TenantsListPage() {
   const { t } = useTranslation()
   const [tenants, setTenants] = useState<TenantListItem[]>([])
   const [tenantMeta, setTenantMeta] = useState<Record<string, TenantMeta>>({})
-  const [stateCounts, setStateCounts] = useState<Record<TenantLifecycleState, number>>({ ...EMPTY_STATE_COUNTS })
-  const [totalCount, setTotalCount] = useState(0)
+  const [stateCounts, setStateCounts] = useState<Record<TenantLifecycleState, number> | null>(null)
+  const [totalCount, setTotalCount] = useState<number>()
   const [namespaces, setNamespaces] = useState<string[]>([])
   const [selectedNamespace, setSelectedNamespace] = useState<string>(ALL_NAMESPACES)
   const [selectedState, setSelectedState] = useState<TenantLifecycleState | null>(null)
   const [searchText, setSearchText] = useState("")
   const [loading, setLoading] = useState(true)
   const [metaLoading, setMetaLoading] = useState(false)
-  const [deleting, setDeleting] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<TenantListItem | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
+  const [countsError, setCountsError] = useState<string | null>(null)
+  const [namespaceError, setNamespaceError] = useState<string | null>(null)
+  const deleteTrigger = useRef<HTMLButtonElement | null>(null)
+  const createLink = useRef<HTMLAnchorElement>(null)
   const loadSeq = useRef(0)
   const countSeq = useRef(0)
 
   const loadNamespaces = async () => {
+    setNamespaceError(null)
     try {
       const res = await api.listNamespaces()
       setNamespaces(Array.from(new Set(res.namespaces.map((item) => item.name))).sort())
     } catch (e) {
       const err = e as ApiError
-      toast.error(err.message || t("Failed to load namespaces"))
+      setNamespaceError(err.message || t("Failed to load namespaces"))
     }
   }
 
   const loadStateCounts = async (namespace: string) => {
     const currentSeq = ++countSeq.current
+    setCountsError(null)
+    setStateCounts(null)
+    setTotalCount(undefined)
     try {
       const res =
         namespace === ALL_NAMESPACES
           ? await api.listTenantStateCounts()
           : await api.listTenantStateCountsByNamespace(namespace)
       if (currentSeq !== countSeq.current) return
-      setStateCounts(parseStateCounts(res))
-      setTotalCount(extractTotal(res))
+      const counts = parseStateCounts(res)
+      setStateCounts(counts)
+      setTotalCount(extractTotal(res, counts))
     } catch (e) {
       if (currentSeq !== countSeq.current) return
       const err = e as ApiError
-      toast.error(err.message || t("Failed to load tenant state counts"))
-      setStateCounts({ ...EMPTY_STATE_COUNTS })
-      setTotalCount(0)
+      setCountsError(err.message || t("Failed to load tenant state counts"))
     }
   }
 
   const load = async (namespace: string, state: TenantLifecycleState | null) => {
     setLoading(true)
+    setListError(null)
     const currentSeq = ++loadSeq.current
 
     try {
@@ -202,46 +205,38 @@ export default function TenantsListPage() {
       if (currentSeq !== loadSeq.current) return
       setTenants(res.tenants)
 
-      if (res.tenants.length === 0) {
-        setTenantMeta({})
-        return
-      }
-
+      setTenantMeta({})
+      if (res.tenants.length === 0) return
       setMetaLoading(true)
+      setLoading(false)
       const metaEntries = await Promise.all(
         res.tenants.map(async (tenant) => {
           const key = makeTenantKey(tenant.namespace, tenant.name)
-          try {
-            const [detailRes, poolRes] = await Promise.all([
-              api.getTenant(tenant.namespace, tenant.name),
-              api.listPools(tenant.namespace, tenant.name),
-            ])
-            const replicas = poolRes.pools.reduce((sum, pool) => sum + pool.replicas, 0)
-            const capacityBytes = poolRes.pools.reduce((sum, pool) => {
-              const oneVolume = parseSizeToBytes(pool.volume_size)
-              if (oneVolume == null) return sum
-              return sum + oneVolume * pool.total_volumes
-            }, 0)
-            return [
-              key,
-              {
-                replicas: replicas || null,
-                version: getVersionFromImage(detailRes.image),
-                capacity: capacityBytes > 0 ? formatBinaryBytes(capacityBytes) : "-",
-                endpoint: buildEndpoint(tenant.namespace, detailRes.services),
-              },
-            ] as const
-          } catch {
-            return [
-              key,
-              {
-                replicas: tenant.pools.reduce((sum, pool) => sum + pool.servers, 0) || null,
-                version: "-",
-                capacity: "-",
-                endpoint: "-",
-              },
-            ] as const
-          }
+          const [detailResult, poolResult] = await Promise.allSettled([
+            api.getTenant(tenant.namespace, tenant.name),
+            api.listPools(tenant.namespace, tenant.name),
+          ])
+          const details = detailResult.status === "fulfilled" ? detailResult.value : null
+          const pools = poolResult.status === "fulfilled" ? poolResult.value?.pools : null
+          const services = details?.services ?? []
+          const s3Service = getTenantService(tenant.name, services, "s3")
+          const replicas = pools
+            ? pools.reduce((sum, pool) => sum + pool.replicas, 0)
+            : tenant.pools.reduce((sum, pool) => sum + pool.servers, 0)
+          const capacityBytes = pools?.reduce((sum, pool) => {
+            const oneVolume = parseSizeToBytes(pool.volume_size)
+            return sum + (oneVolume ?? 0) * pool.total_volumes
+          }, 0)
+          return [
+            key,
+            {
+              replicas: replicas || null,
+              version: getVersionFromImage(details?.image ?? null),
+              capacity: capacityBytes ? formatBinaryBytes(capacityBytes) : "-",
+              endpoint: s3Service ? tenantServiceUrl(tenant.namespace, s3Service) : "-",
+              consoleService: getTenantService(tenant.name, services, "console"),
+            },
+          ] as const
         }),
       )
 
@@ -249,7 +244,7 @@ export default function TenantsListPage() {
       setTenantMeta(Object.fromEntries(metaEntries))
     } catch (e) {
       const err = e as ApiError
-      toast.error(err.message || t("Failed to load tenants"))
+      if (currentSeq === loadSeq.current) setListError(err.message || t("Failed to load tenants"))
     } finally {
       if (currentSeq === loadSeq.current) {
         setLoading(false)
@@ -297,116 +292,72 @@ export default function TenantsListPage() {
     return merged.sort()
   }, [namespaces, tenants])
 
+  const hasFilters = Boolean(searchText.trim() || selectedState || selectedNamespace !== ALL_NAMESPACES)
+
+  const clearFilters = () => {
+    setSearchText("")
+    setSelectedState(null)
+    setSelectedNamespace(ALL_NAMESPACES)
+  }
+
   const handleDelete = async (namespace: string, name: string) => {
-    if (!confirm(t('Delete tenant "{{name}}"? This cannot be undone.', { name }))) return
-    setDeleting(`${namespace}/${name}`)
-    try {
-      await api.deleteTenant(namespace, name)
-      toast.success(t("Tenant deleted"))
-      load(selectedNamespace, selectedState)
-      loadStateCounts(selectedNamespace)
-    } catch (e) {
-      const err = e as ApiError
-      toast.error(err.message || t("Delete failed"))
-    } finally {
-      setDeleting(null)
-    }
-  }
-
-  const handleCopyTenantName = async (name: string) => {
-    try {
-      await navigator.clipboard.writeText(name)
-      toast.success(t("Name copied"))
-    } catch {
-      toast.error(t("Copy failed"))
-    }
-  }
-
-  const handleOpenConsole = (endpoint: string) => {
-    if (!endpoint || endpoint === "-") {
-      toast.warning(t("Endpoint is unavailable"))
-      return
-    }
-    window.open(endpoint, "_blank", "noopener,noreferrer")
+    await api.deleteTenant(namespace, name)
+    toast.success(t("Tenant deleted"))
+    void load(selectedNamespace, selectedState)
+    void loadStateCounts(selectedNamespace)
   }
 
   return (
     <Page>
-      <h1 className="sr-only">{t("Tenants")}</h1>
+      <PageHeader
+        count={totalCount}
+        actions={
+          <Button asChild>
+            <Link ref={createLink} href={routes.tenantNew} prefetch={false}>
+              <RiAddLine />
+              {t("Create Tenant")}
+            </Link>
+          </Button>
+        }
+      >
+        <h1>{t("Tenants")}</h1>
+      </PageHeader>
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 2xl:grid-cols-7">
-        <button
-          type="button"
-          onClick={() => setSelectedState(null)}
-          className={`rounded-md border bg-background px-3 py-3 text-left transition ${
-            selectedState === null
-              ? "border-muted-foreground/40 ring-1 ring-muted-foreground/20"
-              : "border-border hover:border-muted-foreground/40"
-          }`}
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">{t("Total")}</span>
-            <span className="size-2 rounded-full bg-muted-foreground" />
+      <div className="space-y-3">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto]">
+          <div className="relative col-span-2 min-w-0 sm:col-span-1">
+            <RiSearchLine
+              aria-hidden
+              className="pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+            />
+            <Input
+              type="search"
+              aria-label={t("Search by name, namespace or endpoint...")}
+              value={searchText}
+              onChange={(event) => setSearchText(event.target.value)}
+              placeholder={t("Search by name, namespace or endpoint...")}
+              className="w-full ps-9"
+            />
           </div>
-          <p className="mt-2 text-3xl leading-none font-semibold">{totalCount}</p>
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            {selectedState === null ? t("Filtered") : t("Click to filter")}
-          </p>
-        </button>
-        {TENANT_STATES.map((state) => {
-          const theme = STATUS_THEME[state]
-          const active = selectedState === state
-          return (
-            <button
-              key={state}
-              type="button"
-              onClick={() => setSelectedState((prev) => (prev === state ? null : state))}
-              className={`rounded-md border bg-background px-3 py-3 text-left transition ${
-                active ? theme.activeCard : "border-border hover:border-muted-foreground/40"
-              }`}
-            >
-              <div className="flex items-center justify-between">
-                <span className={`text-xs font-medium ${theme.label}`}>{t(state)}</span>
-                <span className={`size-2 rounded-full ${theme.dot}`} />
-              </div>
-              <p className="mt-2 text-3xl leading-none font-semibold">{stateCounts[state]}</p>
-              <p className="mt-1 text-[11px] text-muted-foreground">{active ? t("Filtered") : t("Click to filter")}</p>
-            </button>
-          )
-        })}
-      </div>
-
-      <div className="flex flex-col gap-2 lg:flex-row lg:items-center">
-        <div className="relative flex-1">
-          <RiSearchLine className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            placeholder={t("Search by name, namespace or endpoint...")}
-            className="pl-8"
-          />
-        </div>
-        <div className="flex flex-wrap gap-2 lg:flex-nowrap">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
                 type="button"
                 variant="outline"
-                size="sm"
-                className="min-h-11 min-w-[220px] flex-1 justify-between sm:min-h-0 lg:flex-none"
+                className="min-h-11 min-w-0 justify-between gap-2 sm:min-h-0 sm:max-w-64"
               >
                 <span className="truncate">
                   {selectedNamespace === ALL_NAMESPACES ? t("All Namespaces") : selectedNamespace}
                 </span>
-                <RiArrowDownSLine className="size-4" />
+                <RiArrowDownSLine aria-hidden />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-[220px]">
+            <DropdownMenuContent align="end" className="min-w-52 max-w-[min(22rem,calc(100vw-2rem))]">
               <DropdownMenuRadioGroup value={selectedNamespace} onValueChange={setSelectedNamespace}>
                 <DropdownMenuRadioItem value={ALL_NAMESPACES}>{t("All Namespaces")}</DropdownMenuRadioItem>
                 {namespaceOptions.map((namespace) => (
                   <DropdownMenuRadioItem key={namespace} value={namespace}>
-                    {namespace}
+                    <span className="min-w-0 break-all whitespace-normal">{namespace}</span>
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
@@ -416,141 +367,97 @@ export default function TenantsListPage() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          {selectedState && (
-            <Button type="button" variant="outline" size="sm" onClick={() => setSelectedState(null)}>
-              {t("All States")}
-            </Button>
-          )}
-          <Button asChild size="sm" className="min-h-11 shrink-0 sm:min-h-0">
-            <Link href={routes.tenantNew} prefetch={false}>
-              <RiAddLine className="mr-1 size-4" />
-              {t("Create Tenant")}
-            </Link>
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="outline" className="min-h-11 min-w-0 justify-between gap-2 sm:min-h-0">
+                <span className="truncate">{selectedState ? t(selectedState) : t("All States")}</span>
+                <RiArrowDownSLine aria-hidden />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-48">
+              <DropdownMenuRadioGroup
+                aria-label={t("State")}
+                value={selectedState ?? "all"}
+                onValueChange={(value) => setSelectedState(TENANT_STATES.find((state) => state === value) ?? null)}
+              >
+                {[null, ...TENANT_STATES].map((state) => {
+                  const label = state ? t(state) : t("All States")
+                  const count = (state ? stateCounts?.[state] : totalCount) ?? "—"
+                  return (
+                    <DropdownMenuRadioItem
+                      key={state ?? "all"}
+                      value={state ?? "all"}
+                      aria-label={`${label}: ${count}`}
+                      className="min-h-11 sm:min-h-0"
+                    >
+                      {state && <span aria-hidden className={cn("size-1.5 rounded-full", STATUS_THEME[state].dot)} />}
+                      <span>{label}</span>
+                      <span className="ms-auto font-mono text-muted-foreground tabular-nums">{count}</span>
+                    </DropdownMenuRadioItem>
+                  )
+                })}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
+        {namespaceError !== null && (
+          <LoadError title={t("Failed to load namespaces")} message={namespaceError} retry={loadNamespaces} />
+        )}
+        {countsError !== null && (
+          <LoadError
+            title={t("Failed to load tenant state counts")}
+            message={countsError}
+            retry={() => loadStateCounts(selectedNamespace)}
+          />
+        )}
       </div>
 
-      {loading ? (
-        <div className="flex items-center justify-center py-12">
-          <Spinner className="size-8" />
+      {listError !== null ? (
+        <LoadError
+          title={t("Failed to load tenants")}
+          message={listError}
+          retry={() => load(selectedNamespace, selectedState)}
+        />
+      ) : loading || (metaLoading && filteredTenants.length === 0) ? (
+        <div
+          role="status"
+          className="flex items-center justify-center gap-2 border bg-card py-12 text-sm text-muted-foreground"
+        >
+          <Spinner />
+          {t(loading ? "Loading..." : "Loading tenant metrics...")}
         </div>
       ) : filteredTenants.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-border py-12 text-center text-sm text-muted-foreground">
-          {searchText || selectedState
-            ? t("No tenants match the current filters.")
-            : t("No tenants yet. Create one to get started.")}
-          <div className="mt-4">
-            <Button asChild size="sm">
-              <Link href={routes.tenantNew} prefetch={false}>
-                {t("Create Tenant")}
-              </Link>
+        <div role="status" className="space-y-3 border bg-card px-4 py-12 text-center text-sm text-muted-foreground">
+          <p>
+            {hasFilters ? t("No tenants match the current filters.") : t("No tenants yet. Create one to get started.")}
+          </p>
+          {hasFilters && (
+            <Button type="button" variant="outline" onClick={clearFilters}>
+              {t("Clear filters")}
             </Button>
-          </div>
-        </div>
-      ) : (
-        <div className="rounded-md border border-border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t("Name")}</TableHead>
-                <TableHead>{t("Namespace")}</TableHead>
-                <TableHead>{t("Status")}</TableHead>
-                <TableHead>{t("Replicas")}</TableHead>
-                <TableHead>{t("Version")}</TableHead>
-                <TableHead>{t("Total Capacity")}</TableHead>
-                <TableHead>{t("Endpoint")}</TableHead>
-                <TableHead>{t("Created")}</TableHead>
-                <TableHead className="w-[90px]">{t("Actions")}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {filteredTenants.map((tenant) => {
-                const key = makeTenantKey(tenant.namespace, tenant.name)
-                const meta = tenantMeta[key]
-                const normalizedState = normalizeTenantState(tenant.state)
-                return (
-                  <TableRow key={key}>
-                    <TableCell className="font-medium">
-                      <Link
-                        href={routes.tenantDetail(tenant.namespace, tenant.name)}
-                        prefetch={false}
-                        className="text-primary hover:underline"
-                      >
-                        {tenant.name}
-                      </Link>
-                    </TableCell>
-                    <TableCell>{tenant.namespace}</TableCell>
-                    <TableCell>
-                      <span
-                        className={`inline-flex rounded border px-2 py-0.5 text-xs ${STATUS_THEME[normalizedState].badge}`}
-                      >
-                        {t(normalizedState)}
-                      </span>
-                    </TableCell>
-                    <TableCell>{meta?.replicas ?? "-"}</TableCell>
-                    <TableCell className="text-muted-foreground">{meta?.version ?? "-"}</TableCell>
-                    <TableCell>{meta?.capacity ?? "-"}</TableCell>
-                    <TableCell className="max-w-[340px] truncate text-muted-foreground" title={meta?.endpoint ?? "-"}>
-                      {meta?.endpoint ?? "-"}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {tenant.created_at ? new Date(tenant.created_at).toLocaleDateString() : "-"}
-                    </TableCell>
-                    <TableCell>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon-sm" aria-label={t("Actions")} disabled={deleting === key}>
-                            {deleting === key ? <Spinner className="size-4" /> : <RiMore2Line className="size-4" />}
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-44">
-                          <DropdownMenuItem
-                            onSelect={() => router.push(routes.tenantDetail(tenant.namespace, tenant.name))}
-                          >
-                            <RiEyeLine className="size-4" />
-                            {t("View Details")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            onSelect={() =>
-                              router.push(`${routes.tenantDetail(tenant.namespace, tenant.name)}&tab=yaml&editable=1`)
-                            }
-                          >
-                            <RiPencilLine className="size-4" />
-                            {t("Edit")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => handleCopyTenantName(tenant.name)}>
-                            <RiFileCopyLine className="size-4" />
-                            {t("Copy Name")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => handleOpenConsole(meta?.endpoint ?? "-")}>
-                            <RiExternalLinkLine className="size-4" />
-                            {t("Open Console")}
-                          </DropdownMenuItem>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            variant="destructive"
-                            onSelect={() => handleDelete(tenant.namespace, tenant.name)}
-                            disabled={deleting === key}
-                          >
-                            <RiDeleteBinLine className="size-4" />
-                            {t("Delete")}
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
-                  </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-          {metaLoading && (
-            <div className="flex items-center gap-2 border-t border-border px-3 py-2 text-xs text-muted-foreground">
-              <Spinner className="size-3.5" />
-              {t("Loading tenant metrics...")}
-            </div>
           )}
         </div>
+      ) : (
+        <TenantResults
+          tenants={filteredTenants}
+          metadata={tenantMeta}
+          loadingMetadata={metaLoading}
+          onDelete={(tenant, trigger) => {
+            deleteTrigger.current = trigger
+            setDeleteTarget(tenant)
+          }}
+        />
       )}
+      <TenantDeleteDialog
+        tenant={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDelete={handleDelete}
+        restoreFocus={() => {
+          const trigger = deleteTrigger.current
+          if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus()
+          else createLink.current?.focus()
+        }}
+      />
     </Page>
   )
 }

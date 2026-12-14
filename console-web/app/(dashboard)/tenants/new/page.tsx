@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
 import { routes } from "@/lib/routes"
+import { parseSecurityId } from "@/lib/security-context"
 import * as api from "@/lib/api"
 import type { CreatePoolRequest, CreateTenantRequest, TenantListItem } from "@/types/api"
 import { ApiError } from "@/lib/api-client"
@@ -125,9 +126,9 @@ export default function TenantCreatePage() {
           image: trimmedImage,
           creds_secret: credsSecret.trim() || undefined,
           security_context: {
-            runAsUser: securityContext.runAsUser ? parseInt(securityContext.runAsUser, 10) : undefined,
-            runAsGroup: securityContext.runAsGroup ? parseInt(securityContext.runAsGroup, 10) : undefined,
-            fsGroup: securityContext.fsGroup ? parseInt(securityContext.fsGroup, 10) : undefined,
+            runAsUser: parseSecurityId(securityContext.runAsUser) ?? undefined,
+            runAsGroup: parseSecurityId(securityContext.runAsGroup) ?? undefined,
+            fsGroup: parseSecurityId(securityContext.fsGroup) ?? undefined,
             runAsNonRoot: securityContext.runAsNonRoot,
           },
         }

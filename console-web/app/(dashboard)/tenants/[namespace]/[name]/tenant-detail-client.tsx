@@ -15,6 +15,7 @@ import {
 } from "@remixicon/react"
 import { Page } from "@/components/page"
 import { PageHeader } from "@/components/page-header"
+import { TenantDeleteDialog } from "@/components/tenant-delete-dialog"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -22,6 +23,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
 import { routes } from "@/lib/routes"
+import { parseSecurityId } from "@/lib/security-context"
 import * as api from "@/lib/api"
 import type {
   TenantDetailsResponse,
@@ -137,18 +139,14 @@ const cleanSecurityContextDirtyFields = (): SecurityContextDirtyFields => ({
   runAsNonRoot: false,
 })
 
-function nullableInteger(value: string): number | null {
-  return value.trim() === "" ? null : Number.parseInt(value, 10)
-}
-
 function buildSecurityContextUpdate(
   form: SecurityContextFormState,
   dirty: SecurityContextDirtyFields,
 ): UpdateSecurityContextRequest {
   const update: UpdateSecurityContextRequest = {}
-  if (dirty.runAsUser) update.runAsUser = nullableInteger(form.runAsUser)
-  if (dirty.runAsGroup) update.runAsGroup = nullableInteger(form.runAsGroup)
-  if (dirty.fsGroup) update.fsGroup = nullableInteger(form.fsGroup)
+  if (dirty.runAsUser) update.runAsUser = parseSecurityId(form.runAsUser)
+  if (dirty.runAsGroup) update.runAsGroup = parseSecurityId(form.runAsGroup)
+  if (dirty.fsGroup) update.fsGroup = parseSecurityId(form.fsGroup)
   if (dirty.runAsNonRoot) {
     update.runAsNonRoot = form.runAsNonRoot === "default" ? null : form.runAsNonRoot === "true"
   }
@@ -168,7 +166,8 @@ export function TenantDetailClient({ namespace, name, initialTab, initialYamlEdi
   /** Suppress repeated EventSource `error` toasts until a successful reconnect (`onopen`). */
   const eventsStreamTransportErrorToastRef = useRef(false)
   const [loading, setLoading] = useState(true)
-  const [deleting, setDeleting] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const deleteTrigger = useRef<HTMLButtonElement>(null)
   const [addPoolOpen, setAddPoolOpen] = useState(false)
   const [addPoolForm, setAddPoolForm] = useState<AddPoolRequest>({
     name: "pool-new",
@@ -386,18 +385,9 @@ export function TenantDetailClient({ namespace, name, initialTab, initialYamlEdi
   }
 
   const handleDeleteTenant = async () => {
-    if (!confirm(t("Delete this tenant? This cannot be undone."))) return
-    setDeleting(true)
-    try {
-      await api.deleteTenant(namespace, name)
-      toast.success(t("Tenant deleted"))
-      router.push(routes.tenants)
-    } catch (e) {
-      const err = e as ApiError
-      toast.error(err.message || t("Delete failed"))
-    } finally {
-      setDeleting(false)
-    }
+    await api.deleteTenant(namespace, name)
+    toast.success(t("Tenant deleted"))
+    router.push(routes.tenants)
   }
 
   const handleAddPool = async (e: React.FormEvent) => {
@@ -628,6 +618,12 @@ export function TenantDetailClient({ namespace, name, initialTab, initialYamlEdi
 
   return (
     <Page>
+      <TenantDeleteDialog
+        tenant={confirmDelete ? { namespace, name } : null}
+        onClose={() => setConfirmDelete(false)}
+        onDelete={handleDeleteTenant}
+        restoreFocus={() => deleteTrigger.current?.focus()}
+      />
       <PageHeader
         actions={
           <div className="flex gap-2">
@@ -637,8 +633,8 @@ export function TenantDetailClient({ namespace, name, initialTab, initialYamlEdi
                 {t("Back")}
               </Link>
             </Button>
-            <Button variant="destructive" size="sm" disabled={deleting} onClick={handleDeleteTenant}>
-              {deleting ? <Spinner className="mr-1 size-4" /> : <RiDeleteBinLine className="mr-1 size-4" />}
+            <Button ref={deleteTrigger} variant="destructive" size="sm" onClick={() => setConfirmDelete(true)}>
+              <RiDeleteBinLine className="mr-1 size-4" />
               {t("Delete Tenant")}
             </Button>
           </div>

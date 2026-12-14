@@ -1,10 +1,31 @@
 import type { Metadata } from "next"
+import localFont from "next/font/local"
 import Script from "next/script"
 import { ThemeProvider } from "next-themes"
 import { I18nProvider } from "@/components/providers/i18n-provider"
 import { AuthProvider } from "@/contexts/auth-context"
 import { AppUiProvider } from "@/components/providers/app-ui-provider"
 import "./globals.css"
+
+const archivo = localFont({
+  src: "../assets/fonts/archivo-variable.ttf",
+  variable: "--font-archivo",
+  weight: "100 900",
+  display: "swap",
+  declarations: [{ prop: "font-stretch", value: "62% 125%" }],
+})
+const geist = localFont({
+  src: "../assets/fonts/geist-variable.ttf",
+  variable: "--font-geist-sans",
+  weight: "100 900",
+  display: "swap",
+})
+const geistMono = localFont({
+  src: "../assets/fonts/geist-mono-variable.ttf",
+  variable: "--font-geist-mono",
+  weight: "100 900",
+  display: "swap",
+})
 
 export const metadata: Metadata = {
   title: "RustFS Operator Console",
@@ -22,7 +43,7 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning className={`${archivo.variable} ${geist.variable} ${geistMono.variable}`}>
       <body className="antialiased">
         <Script id="set-base-href" strategy="beforeInteractive">
           {setBaseHrefInline}

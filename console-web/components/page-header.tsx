@@ -1,35 +1,47 @@
+"use client"
+
+import { useTranslation } from "react-i18next"
 import { cn } from "@/lib/utils"
 
 export function PageHeader({
   children,
   description,
   actions,
+  count,
   className,
   sticky = true,
 }: {
   children: React.ReactNode
   description?: React.ReactNode
   actions?: React.ReactNode
+  count?: number
   className?: string
   sticky?: boolean
 }) {
+  const { t, i18n } = useTranslation()
   return (
-    <div
+    <header
+      lang={i18n?.resolvedLanguage}
       className={cn(
-        "flex flex-col justify-between gap-4 bg-background py-1 lg:flex-row lg:items-start",
-        sticky && "lg:sticky lg:top-0 lg:z-10 lg:bg-background/95 lg:py-2 lg:backdrop-blur",
+        "flex min-w-0 flex-col justify-between gap-5 lg:flex-row lg:items-end",
+        sticky && "lg:sticky lg:top-0 lg:z-10 lg:bg-background lg:py-2",
         className,
       )}
     >
-      <div className="min-w-0 space-y-2 [&_h1]:font-heading [&_h1]:text-lg [&_h1]:font-semibold">
+      <div className="page-heading flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-2 [&>p]:w-full">
         {children}
-        {description}
+        {count !== undefined && (
+          <span className="font-mono text-sm tabular-nums text-muted-foreground" aria-label={`${t("Total")}: ${count}`}>
+            {new Intl.NumberFormat(i18n?.resolvedLanguage).format(count)}
+          </span>
+        )}
+        {description && <div className="w-full max-w-2xl text-sm text-muted-foreground">{description}</div>}
       </div>
       {actions && (
-        <div className="-mx-1 flex max-w-full flex-none items-center gap-2 overflow-x-auto px-1 pb-1 [&_[data-slot=button]]:min-h-11 sm:[&_[data-slot=button]]:min-h-0 lg:justify-end lg:pb-0">
+        <div className="page-actions flex min-w-0 flex-wrap items-center gap-2 lg:shrink-0 lg:justify-end">
           {actions}
         </div>
       )}
-    </div>
+    </header>
   )
 }

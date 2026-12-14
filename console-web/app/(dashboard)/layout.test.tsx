@@ -13,10 +13,11 @@
 // limitations under the License.
 
 import type { AnchorHTMLAttributes, ReactNode } from "react"
-import { act, fireEvent, render, screen } from "@testing-library/react"
+import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import DashboardLayout from "./layout"
+import { usePathname } from "next/navigation"
 
 type LinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; prefetch?: boolean }
 
@@ -33,7 +34,8 @@ vi.mock("next/link", () => ({
 }))
 
 vi.mock("next/navigation", () => ({
-  usePathname: () => "/",
+  usePathname: vi.fn(() => "/"),
+  useSearchParams: () => new URLSearchParams("namespace=production&name=archive"),
 }))
 
 vi.mock("react-i18next", () => ({
@@ -52,6 +54,7 @@ describe("DashboardLayout", () => {
   let desktopListener: ((event: MediaQueryListEvent) => void) | undefined
 
   beforeEach(() => {
+    vi.mocked(usePathname).mockReturnValue("/")
     desktopListener = undefined
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
@@ -79,5 +82,18 @@ describe("DashboardLayout", () => {
     act(() => desktopListener?.({ matches: true } as MediaQueryListEvent))
 
     expect(screen.queryByRole("dialog", { name: "Navigation" })).not.toBeInTheDocument()
+  })
+
+  it("keeps the active tenant link accessible when desktop navigation is collapsed", () => {
+    vi.mocked(usePathname).mockReturnValue("/tenants/detail")
+    render(<DashboardLayout>content</DashboardLayout>)
+    fireEvent.click(screen.getByRole("button", { name: "Collapse navigation" }))
+    expect(screen.getByRole("button", { name: "Expand navigation" })).toHaveAttribute("aria-expanded", "false")
+    const navigation = within(screen.getByRole("navigation", { name: "Navigation" }))
+    expect(navigation.getByRole("link", { name: "Tenants" })).toHaveAttribute("aria-current", "page")
+    const breadcrumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }))
+    expect(breadcrumb.getByRole("link", { name: "Tenants" })).toHaveAttribute("href", "/tenants")
+    expect(breadcrumb.getByText("production")).toBeVisible()
+    expect(breadcrumb.getByText("archive")).toHaveAttribute("aria-current", "page")
   })
 })
