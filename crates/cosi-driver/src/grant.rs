@@ -133,7 +133,7 @@ fn credential_map(
     secrets.insert("AWS_SECRET_ACCESS_KEY".to_string(), secret_key.to_string());
     secrets.insert("accesskey".to_string(), access_key.to_string());
     secrets.insert("secretkey".to_string(), secret_key.to_string());
-    secrets.insert("endpoint".to_string(), params.endpoint.clone());
+    secrets.insert("endpoint".to_string(), params.client_endpoint().to_string());
     secrets.insert("region".to_string(), params.region.clone());
     secrets.insert(
         "BUCKETS".to_string(),
@@ -304,7 +304,8 @@ pub async fn revoke_bucket_access(
 #[cfg(test)]
 mod tests {
     use super::{
-        RotationAction, resolve_password_rotation, resolve_policy_name, should_write_canned_policy,
+        RotationAction, credential_map, resolve_password_rotation, resolve_policy_name,
+        should_write_canned_policy,
     };
     use crate::parameters::BackendParameters;
     use std::collections::HashMap;
@@ -388,5 +389,23 @@ mod tests {
             resolve_password_rotation(true, true),
             RotationAction::RotatePassword
         );
+    }
+
+    #[test]
+    fn credentials_use_public_endpoint_when_set() {
+        let buckets = vec!["b".to_string()];
+        let params = params_with_policy(None);
+        let secrets = credential_map("ak", "sk", &params, &buckets);
+        assert_eq!(secrets["endpoint"], "http://rustfs");
+
+        let mut map = HashMap::new();
+        map.insert("endpoint".into(), "http://rustfs".into());
+        map.insert("publicEndpoint".into(), "https://s3.example.com".into());
+        map.insert("objectStoreUserSecretName".into(), "s".into());
+        map.insert("objectStoreUserSecretNamespace".into(), "ns".into());
+        let params = BackendParameters::from_map(&map).unwrap();
+        let secrets = credential_map("ak", "sk", &params, &buckets);
+        assert_eq!(secrets["endpoint"], "https://s3.example.com");
+        assert_eq!(params.endpoint, "http://rustfs");
     }
 }

@@ -1465,7 +1465,10 @@ Kubernetes API 权限（sidecar 需要 `objectstorage.k8s.io` 相关资源；驱
 
 3. 创建 `driverName` 为 `rustfs.objectstorage.k8s.io`、`authenticationType` 为 `Key`（驱动仅支持这一种
    认证方式）的 `BucketClass` 和 `BucketAccessClass`，将 `endpoint`、`objectStoreUserSecretName`、
-   `objectStoreUserSecretNamespace` 指向某个 Tenant 的 S3 端点及其管理员凭据 Secret，再创建引用它们的
+   `objectStoreUserSecretNamespace` 指向某个 Tenant 的 S3 端点及其管理员凭据 Secret。驱动通过 `endpoint`
+   调用 RustFS 管理 API，因此该地址必须能访问管理路径（通常为集群内 Service）。若客户端使用其他 S3 端点
+   （例如屏蔽管理 API 的公网 HTTPS ingress），可在 `BucketAccessClass` 上设置 `publicEndpoint`，
+   它将代替 `endpoint` 写入凭据。然后创建引用它们的
    `BucketClaim` 和 `BucketAccess`，并显式设置 `spec.protocol: S3`——`objectstorage-sidecar`
    v0.2.2 会原样将该字段写入生成的凭据，并未实现 CRD 文档中所述“回退到桶支持的协议”的逻辑，省略该字段会
    导致协议值为空。完整示例（含消费生成 Secret 的工作负载 Pod）参见
@@ -1481,7 +1484,7 @@ Kubernetes API 权限（sidecar 需要 `objectstorage.k8s.io` 相关资源；驱
        "bucketName": "<生成的 S3 桶名称>",
        "authenticationType": "Key",
        "secretS3": {
-         "endpoint": "<BucketClass 的 endpoint 参数>",
+         "endpoint": "<BucketAccessClass 的 publicEndpoint 参数，未设置时为 endpoint>",
          "region": "<BucketClass 的 region 参数>",
          "accessKeyID": "<S3 access key>",
          "accessSecretKey": "<S3 secret key>"

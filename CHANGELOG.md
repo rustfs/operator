@@ -27,6 +27,7 @@ All notable changes to RustFS Operator are documented in this file. The format i
 - Tenant `spec.podAnnotations` adds custom annotations to the Pod template of every storage pool.
 - The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
 - The Operator Helm chart can install the storage recording rules required by the main Grafana dashboard as a `PrometheusRule`. Set `dashboard.prometheusRule.enabled=true` to enable it; it is disabled by default and requires the Prometheus Operator CRDs. The rules are vendored from RustFS revision `7d8ba20`, the same revision as the dashboards.
+- The COSI driver accepts an optional `publicEndpoint` parameter on `BucketAccessClass`. When set, it is written into the BucketAccess credentials instead of `endpoint`, which the driver keeps using for RustFS admin calls. This lets clients use a public S3 endpoint that does not expose the admin API.
 
 ### Changed
 
