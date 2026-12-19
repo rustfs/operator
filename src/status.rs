@@ -152,6 +152,14 @@ impl StatusError {
                 ConditionType::KmsReady,
                 sanitize_message(message),
             ),
+            context::Error::ResourceNamespaceNotAllowed { namespace } => Self::blocked(
+                Reason::ResourceNamespaceNotAllowed,
+                ConditionType::SpecValid,
+                format!(
+                    "Tenant namespace '{}' is not included in discovery.resourceNamespaces; referenced Secrets and ConfigMaps cannot be read",
+                    namespace
+                ),
+            ),
             context::Error::Types { source } => Self::from_types_error(source),
             context::Error::Kube { .. } => Self::transient(
                 Reason::KubernetesApiError,
@@ -821,6 +829,30 @@ mod tests {
             vec!["replaceOidcExtraCaBundle"]
         );
         assert!(status.condition(ConditionType::WorkloadsReady).is_none());
+    }
+
+    #[test]
+    fn status_builder_blocks_references_outside_resource_namespace_scope() {
+        let tenant = crate::tests::create_test_tenant(None, None);
+        let err = context::Error::ResourceNamespaceNotAllowed {
+            namespace: "default".to_string(),
+        };
+
+        let status_error = StatusError::from_context_error(&err);
+        let mut builder = StatusBuilder::from_tenant(&tenant);
+        builder.mark_error(&status_error);
+        let status = builder.build();
+
+        let condition = status.condition(ConditionType::SpecValid).unwrap();
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason, "ResourceNamespaceNotAllowed");
+        assert_eq!(status.current_state, "Blocked");
+        assert!(condition.message.contains("discovery.resourceNamespaces"));
+        assert_eq!(
+            crate::types::v1alpha1::status::next_actions_for_reason(&condition.reason),
+            vec!["updateDiscoveryResourceNamespaces", "inspectOperatorRbac"]
+        );
+        assert!(status.condition(ConditionType::CredentialsReady).is_none());
     }
 
     #[test]

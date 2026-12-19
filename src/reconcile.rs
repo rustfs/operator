@@ -955,7 +955,8 @@ pub fn error_policy(object: Arc<Tenant>, error: &Error, _ctx: Arc<Context>) -> A
             | context::Error::OidcExtraCaBundleInvalid { .. }
             | context::Error::KmsSecretNotFound { .. }
             | context::Error::KmsSecretMissingKey { .. }
-            | context::Error::KmsConfigInvalid { .. } => Duration::from_secs(60),
+            | context::Error::KmsConfigInvalid { .. }
+            | context::Error::ResourceNamespaceNotAllowed { .. } => Duration::from_secs(60),
 
             // Kubernetes API errors - might be transient (network, API server issues)
             // Use shorter requeue for faster recovery
@@ -1019,6 +1020,7 @@ fn reconcile_error_reason(error: &Error) -> &'static str {
             context::Error::KmsSecretNotFound { .. } => "KmsSecretNotFound",
             context::Error::KmsSecretMissingKey { .. } => "KmsSecretMissingKey",
             context::Error::KmsConfigInvalid { .. } => "KmsConfigInvalid",
+            context::Error::ResourceNamespaceNotAllowed { .. } => "ResourceNamespaceNotAllowed",
             context::Error::Kube { .. } => "KubernetesApiError",
             context::Error::Record { .. } => "KubernetesEventRecordError",
             context::Error::Types { .. } => "TypeError",

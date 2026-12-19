@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::cluster_dns::ClusterDomain;
+use crate::resource_namespaces::ResourceNamespaces;
 use crate::types;
 use crate::types::v1alpha1::encryption::LocalKmsMasterKeySecretRef;
 use crate::types::v1alpha1::tenant::{OidcExtraCaCertSecretRef, RpcSecretRef, Tenant};
@@ -135,6 +136,12 @@ pub enum Error {
 
     #[snafu(display("KMS configuration invalid: {}", message))]
     KmsConfigInvalid { message: String },
+
+    #[snafu(display(
+        "Tenant namespace '{}' is not included in discovery.resourceNamespaces; referenced Secrets and ConfigMaps cannot be read",
+        namespace
+    ))]
+    ResourceNamespaceNotAllowed { namespace: String },
 
     #[snafu(transparent)]
     Serde { source: serde_json::Error },
@@ -526,6 +533,7 @@ pub struct Context {
     pub(crate) client: kube::Client,
     pub(crate) recorder: Recorder,
     cluster_domain: ClusterDomain,
+    resource_namespaces: ResourceNamespaces,
 }
 
 impl Context {
@@ -537,6 +545,14 @@ impl Context {
         client: kube::Client,
         cluster_domain: ClusterDomain,
     ) -> Self {
+        Self::new_with_resource_namespaces(client, cluster_domain, ResourceNamespaces::default())
+    }
+
+    pub(crate) fn new_with_resource_namespaces(
+        client: kube::Client,
+        cluster_domain: ClusterDomain,
+        resource_namespaces: ResourceNamespaces,
+    ) -> Self {
         let reporter = Reporter {
             controller: "rustfs-operator".into(),
             instance: std::env::var("HOSTNAME").ok(),
@@ -547,11 +563,26 @@ impl Context {
             client,
             recorder,
             cluster_domain,
+            resource_namespaces,
         }
     }
 
     pub(crate) fn cluster_domain(&self) -> &str {
         self.cluster_domain.as_str()
+    }
+
+    /// Reject Tenant references the configured discovery scope cannot read.
+    pub(crate) fn validate_resource_reference_scope(&self, tenant: &Tenant) -> Result<(), Error> {
+        if !self.resource_namespaces.is_restricted()
+            || !tenant.spec.has_secret_or_config_map_references()
+        {
+            return Ok(());
+        }
+        let namespace = tenant.namespace()?;
+        if self.resource_namespaces.allows(&namespace) {
+            return Ok(());
+        }
+        Err(Error::ResourceNamespaceNotAllowed { namespace })
     }
 
     /// send event
@@ -1701,5 +1732,120 @@ mod transient_kube_error_tests {
         assert!(!is_transient_kube_error(&Error::CredentialSecretNotFound {
             name: "creds".to_string(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod resource_namespace_scope_tests {
+    use super::Context;
+    use crate::cluster_dns::ClusterDomain;
+    use crate::resource_namespaces::ResourceNamespaces;
+    use k8s_openapi::api::core::v1 as corev1;
+    use kube::{Client, client::Body};
+    use std::convert::Infallible;
+    use tower::service_fn;
+
+    fn unused_client() -> Client {
+        Client::new(
+            service_fn(|_request: http::Request<Body>| async {
+                Ok::<_, Infallible>(
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .body(Body::empty())
+                        .expect("mock response builds"),
+                )
+            }),
+            "default",
+        )
+    }
+
+    fn scoped_context(namespaces: &str) -> Context {
+        Context::new_with_resource_namespaces(
+            unused_client(),
+            ClusterDomain::default(),
+            ResourceNamespaces::parse(namespaces).expect("test namespaces parse"),
+        )
+    }
+
+    #[tokio::test]
+    async fn cluster_wide_default_allows_references_in_any_namespace() {
+        let ctx = Context::new(unused_client());
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.spec.creds_secret = Some(corev1::LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+
+        assert!(ctx.validate_resource_reference_scope(&tenant).is_ok());
+    }
+
+    #[tokio::test]
+    async fn scoped_discovery_rejects_secret_and_config_map_references_outside_scope() {
+        let ctx = scoped_context("rustfs-system,rustfs-tenants");
+
+        let mut secret_tenant = crate::tests::create_test_tenant(None, None);
+        secret_tenant.spec.creds_secret = Some(corev1::LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+        let error = ctx
+            .validate_resource_reference_scope(&secret_tenant)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            super::Error::ResourceNamespaceNotAllowed { namespace } if namespace == "default"
+        ));
+
+        let mut config_map_tenant = crate::tests::create_test_tenant(None, None);
+        config_map_tenant.spec.env.push(corev1::EnvVar {
+            name: "RUSTFS_REGION".to_string(),
+            value_from: Some(corev1::EnvVarSource {
+                config_map_key_ref: Some(corev1::ConfigMapKeySelector {
+                    name: "runtime-settings".to_string(),
+                    key: "region".to_string(),
+                    optional: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(matches!(
+            ctx.validate_resource_reference_scope(&config_map_tenant)
+                .unwrap_err(),
+            super::Error::ResourceNamespaceNotAllowed { namespace } if namespace == "default"
+        ));
+
+        let mut volume_tenant = crate::tests::create_test_tenant(None, None);
+        volume_tenant.spec.additional_volumes = serde_json::from_value(serde_json::json!([
+            {
+                "name": "projected-volume",
+                "projected": {
+                    "sources": [
+                        { "secret": { "name": "volume-secret" } },
+                        { "configMap": { "name": "volume-config" } }
+                    ]
+                }
+            }
+        ]))
+        .expect("additional volumes should deserialize");
+        assert!(matches!(
+            ctx.validate_resource_reference_scope(&volume_tenant)
+                .unwrap_err(),
+            super::Error::ResourceNamespaceNotAllowed { namespace } if namespace == "default"
+        ));
+
+        let mut allowed_tenant = crate::tests::create_test_tenant(None, None);
+        allowed_tenant.metadata.namespace = Some("rustfs-tenants".to_string());
+        allowed_tenant.spec.creds_secret = Some(corev1::LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+        assert!(
+            ctx.validate_resource_reference_scope(&allowed_tenant)
+                .is_ok()
+        );
+
+        let unreferenced_tenant = crate::tests::create_test_tenant(None, None);
+        assert!(
+            ctx.validate_resource_reference_scope(&unreferenced_tenant)
+                .is_ok()
+        );
     }
 }

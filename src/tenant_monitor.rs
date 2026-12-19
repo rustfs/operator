@@ -14,6 +14,7 @@
 
 use crate::{
     metrics::{self, TenantStorageMetrics},
+    resource_namespaces::ResourceNamespaces,
     sts::rustfs_client::{RustfsAdminClient, RustfsServerInfo},
     types::v1alpha1::tenant::Tenant,
 };
@@ -47,7 +48,12 @@ pub fn interval() -> Duration {
     }
 }
 
-pub async fn run(client: Client, cancel: CancellationToken, cluster_domain: String) {
+pub async fn run(
+    client: Client,
+    cancel: CancellationToken,
+    cluster_domain: String,
+    resource_namespaces: ResourceNamespaces,
+) {
     let interval = interval();
     info!(
         interval_seconds = interval.as_secs(),
@@ -55,7 +61,7 @@ pub async fn run(client: Client, cancel: CancellationToken, cluster_domain: Stri
     );
 
     loop {
-        poll_all_tenants(client.clone(), &cluster_domain).await;
+        poll_all_tenants(client.clone(), &cluster_domain, resource_namespaces.clone()).await;
 
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -67,7 +73,11 @@ pub async fn run(client: Client, cancel: CancellationToken, cluster_domain: Stri
     }
 }
 
-async fn poll_all_tenants(client: Client, cluster_domain: &str) {
+async fn poll_all_tenants(
+    client: Client,
+    cluster_domain: &str,
+    resource_namespaces: ResourceNamespaces,
+) {
     let started = Instant::now();
     let tenants = match list_all_tenants(client.clone()).await {
         Ok(tenants) => tenants,
@@ -92,14 +102,20 @@ async fn poll_all_tenants(client: Client, cluster_domain: &str) {
         .for_each_concurrent(MAX_CONCURRENT_TENANT_POLLS, |tenant| {
             let client = client.clone();
             let cluster_domain = cluster_domain.to_string();
+            let resource_namespaces = resource_namespaces.clone();
             async move {
-                poll_tenant(client, tenant, &cluster_domain).await;
+                poll_tenant(client, tenant, &cluster_domain, &resource_namespaces).await;
             }
         })
         .await;
 }
 
-async fn poll_tenant(client: Client, tenant: Tenant, cluster_domain: &str) {
+async fn poll_tenant(
+    client: Client,
+    tenant: Tenant,
+    cluster_domain: &str,
+    resource_namespaces: &ResourceNamespaces,
+) {
     let started = Instant::now();
     let tenant_name = tenant.name();
     let namespace = match tenant.namespace() {
@@ -110,6 +126,16 @@ async fn poll_tenant(client: Client, tenant: Tenant, cluster_domain: &str) {
             return;
         }
     };
+
+    if !resource_namespaces.allows(&namespace) {
+        debug!(
+            namespace = %namespace,
+            tenant = %tenant_name,
+            "tenant storage monitor skipped tenant outside discovery resource namespaces"
+        );
+        metrics::record_tenant_monitor_skipped(&namespace, &tenant_name, started.elapsed());
+        return;
+    }
 
     if tenant.spec.creds_secret.is_none() {
         debug!(
@@ -300,5 +326,74 @@ mod tests {
         assert_eq!(metrics.object_usage_bytes, 80);
         assert_eq!(metrics.write_quorum_drives, 2);
         assert!(!metrics.healthy);
+    }
+
+    #[tokio::test]
+    async fn out_of_scope_tenants_are_skipped_before_secret_reads() {
+        use k8s_openapi::api::core::v1::LocalObjectReference;
+        use kube::client::Body;
+        use std::convert::Infallible;
+        use std::sync::{Arc, Mutex};
+        use tower::service_fn;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let client = Client::new(
+            service_fn(move |request: http::Request<Body>| {
+                let recorded = recorded.clone();
+                async move {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_string());
+                    let body = serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "reason": "NotFound",
+                        "code": 404,
+                        "message": "not found"
+                    });
+                    Ok::<_, Infallible>(
+                        http::Response::builder()
+                            .status(http::StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&body).expect("status serializes"),
+                            ))
+                            .expect("mock response builds"),
+                    )
+                }
+            }),
+            "default",
+        );
+        let scope = ResourceNamespaces::parse("allowed-scope").unwrap();
+
+        let mut outside = crate::tests::create_test_tenant(None, None);
+        outside.metadata.namespace = Some("outside-scope".to_string());
+        outside.spec.creds_secret = Some(LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+        poll_tenant(client.clone(), outside, "cluster.local", &scope).await;
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "out-of-scope tenants must not read Secrets: {:?}",
+            requests.lock().unwrap()
+        );
+
+        let mut allowed = crate::tests::create_test_tenant(None, None);
+        allowed.metadata.name = Some("allowed-tenant".to_string());
+        allowed.metadata.namespace = Some("allowed-scope".to_string());
+        allowed.spec.creds_secret = Some(LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+        poll_tenant(client, allowed, "cluster.local", &scope).await;
+        let paths = requests.lock().unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "/api/v1/namespaces/allowed-scope/secrets/credentials"),
+            "in-scope tenants must still be polled: {paths:?}"
+        );
     }
 }
