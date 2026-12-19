@@ -40,6 +40,7 @@ pub enum StsError {
     InvalidParameterValue { parameter: &'static str },
     InvalidIdentityToken,
     AccessDenied,
+    TenantNamespaceNotAllowed,
     UnsupportedRequestPolicy,
     TenantTlsClientCertificateUnsupported,
     InternalError,
@@ -56,6 +57,7 @@ impl StsError {
             Self::InvalidParameterValue { .. } => "InvalidParameterValue",
             Self::InvalidIdentityToken => "InvalidIdentityToken",
             Self::AccessDenied | Self::UnsupportedRequestPolicy => "AccessDenied",
+            Self::TenantNamespaceNotAllowed => "TenantNamespaceNotAllowed",
             Self::TenantTlsClientCertificateUnsupported => "TenantTlsClientCertificateUnsupported",
             Self::InternalError => "InternalError",
             Self::NotImplemented => "NotImplemented",
@@ -76,6 +78,10 @@ impl StsError {
             Self::InvalidIdentityToken => "The provided web identity token is invalid.".to_string(),
             Self::AccessDenied => {
                 "The request is not authorized by a matching PolicyBinding.".to_string()
+            }
+            Self::TenantNamespaceNotAllowed => {
+                "The Tenant namespace is outside the operator's configured resource discovery namespaces."
+                    .to_string()
             }
             Self::UnsupportedRequestPolicy => {
                 "Caller-supplied Policy request parameters are not supported by Operator STS."

@@ -138,6 +138,7 @@ pub enum Reason {
     KmsSecretNotFound,
     KmsSecretMissingKey,
     KmsConfigInvalid,
+    ResourceNamespaceNotAllowed,
     TlsDisabled,
     TlsConfigured,
     CertManagerCrdMissing,
@@ -228,6 +229,7 @@ impl Reason {
             Self::KmsSecretNotFound => "KmsSecretNotFound",
             Self::KmsSecretMissingKey => "KmsSecretMissingKey",
             Self::KmsConfigInvalid => "KmsConfigInvalid",
+            Self::ResourceNamespaceNotAllowed => "ResourceNamespaceNotAllowed",
             Self::TlsDisabled => "TlsDisabled",
             Self::TlsConfigured => "TlsConfigured",
             Self::CertManagerCrdMissing => "CertManagerCrdMissing",
@@ -535,6 +537,7 @@ pub fn is_blocked_reason(reason: &str) -> bool {
             | "KmsSecretNotFound"
             | "KmsSecretMissingKey"
             | "KmsConfigInvalid"
+            | "ResourceNamespaceNotAllowed"
             | "CertManagerCrdMissing"
             | "CertManagerIssuerNotFound"
             | "CertManagerCertificateApplyFailed"
@@ -621,6 +624,9 @@ pub fn next_actions_for_reason(reason: &str) -> Vec<&'static str> {
         "KmsSecretNotFound" => vec!["createKmsSecret"],
         "KmsSecretMissingKey" => vec!["addRequiredKmsSecretKey"],
         "KmsConfigInvalid" => vec!["fixKmsConfig"],
+        "ResourceNamespaceNotAllowed" => {
+            vec!["updateDiscoveryResourceNamespaces", "inspectOperatorRbac"]
+        }
         "CertManagerCrdMissing" => vec!["installCertManager", "switchToExternalSecret"],
         "CertManagerIssuerNotFound" => vec!["createIssuer", "fixIssuerRef"],
         "CertManagerCertificateApplyFailed" => vec!["fixCertificateSpec", "inspectOperatorLogs"],

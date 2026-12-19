@@ -77,6 +77,13 @@ Name of the namespaced Role used by STS auto TLS.
 {{- end }}
 
 {{/*
+Name of the namespaced Role used for scoped Secret and ConfigMap discovery.
+*/}}
+{{- define "rustfs-operator.resourceDiscoveryRoleName" -}}
+{{- printf "%s-resource-discovery" (include "rustfs-operator.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
 Optional Service ipFamilyPolicy / ipFamilies from values.network.
 */}}
 {{- define "rustfs-operator.serviceNetwork" -}}

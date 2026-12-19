@@ -30,6 +30,7 @@ use crate::http_admission::{
     AdmissionConfig, AdmissionControl, AdmissionEndpoint, AdmissionRejection,
 };
 use crate::metrics::UnauthenticatedRequestOutcome;
+use crate::resource_namespaces::ResourceNamespaces;
 use crate::sts::binding;
 use crate::sts::error::{StsError, StsErrorType, render_sts_error_xml_with_type};
 use crate::sts::rustfs_client::{RustfsAdminClient, RustfsClientError};
@@ -180,6 +181,7 @@ async fn assume_role_with_web_identity(
     let runtime = RealStsRuntime {
         kube_client: kube_client.clone(),
         cluster_domain: state.cluster_domain.as_ref().clone(),
+        resource_namespaces: state.resource_namespaces.clone(),
     };
 
     process_assume_role_request(&runtime, parsed_request).await
@@ -226,6 +228,7 @@ trait StsRuntime {
 struct RealStsRuntime {
     kube_client: Client,
     cluster_domain: String,
+    resource_namespaces: ResourceNamespaces,
 }
 
 #[async_trait]
@@ -257,7 +260,13 @@ impl StsRuntime for RealStsRuntime {
         &self,
         tenant: &Tenant,
     ) -> Result<RustfsAdminClient, StsError> {
-        create_rustfs_admin_client(&self.kube_client, tenant, &self.cluster_domain).await
+        create_rustfs_admin_client(
+            &self.kube_client,
+            tenant,
+            &self.cluster_domain,
+            &self.resource_namespaces,
+        )
+        .await
     }
 
     async fn fetch_canned_policy(
@@ -635,7 +644,12 @@ async fn create_rustfs_admin_client(
     client: &Client,
     tenant: &Tenant,
     cluster_domain: &str,
+    resource_namespaces: &ResourceNamespaces,
 ) -> Result<RustfsAdminClient, StsError> {
+    let namespace = tenant.namespace().map_err(|_| StsError::InternalError)?;
+    if !resource_namespaces.allows(&namespace) {
+        return Err(StsError::TenantNamespaceNotAllowed);
+    }
     if !tenant.spec.tls.as_ref().is_some_and(|tls| tls.is_enabled()) {
         return Err(StsError::InvalidParameterValue {
             parameter: "tenantTls",
@@ -674,7 +688,9 @@ fn xml_response(status_code: StatusCode, body: String) -> Response {
 
 fn sts_error_status(error: &StsError) -> StatusCode {
     match error {
-        StsError::AccessDenied | StsError::UnsupportedRequestPolicy => StatusCode::FORBIDDEN,
+        StsError::AccessDenied
+        | StsError::UnsupportedRequestPolicy
+        | StsError::TenantNamespaceNotAllowed => StatusCode::FORBIDDEN,
         StsError::InvalidParameterValue { .. }
         | StsError::TenantTlsClientCertificateUnsupported
         | StsError::MissingParameter { .. }
@@ -1559,6 +1575,231 @@ mod tests {
             .expect_err("any failed binding policy must reject the STS request");
 
         assert!(matches!(error, StsError::InternalError));
+    }
+
+    #[tokio::test]
+    async fn sts_http_rejects_tenant_outside_discovery_scope_before_secret_reads() {
+        use http::{Response as HttpResponse, StatusCode as HttpStatusCode};
+        use kube::client::Body as KubeBody;
+        use std::convert::Infallible;
+        use std::sync::Arc;
+        use tower::service_fn;
+
+        let audience = super::operator_sts_audience();
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.metadata.name = Some("rustfs-a".to_string());
+        tenant.metadata.namespace = Some("tenant-a".to_string());
+        tenant.spec.creds_secret = Some(k8s_openapi::api::core::v1::LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+        tenant.spec.tls = Some(crate::types::v1alpha1::tls::TlsConfig {
+            mode: crate::types::v1alpha1::tls::TlsMode::External,
+            ..Default::default()
+        });
+        let tenant_json = serde_json::to_value(&tenant).expect("tenant serializes");
+
+        let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let recorded = requests.clone();
+        let service = service_fn(move |request: axum::http::Request<KubeBody>| {
+            let recorded = recorded.clone();
+            let audience = audience.clone();
+            let tenant_json = tenant_json.clone();
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_string();
+                recorded.lock().unwrap().push((method, path.clone()));
+                let body = if path == "/apis/authentication.k8s.io/v1/tokenreviews" {
+                    serde_json::json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "metadata": {},
+                        "spec": {},
+                        "status": {
+                            "authenticated": true,
+                            "user": {
+                                "username": "system:serviceaccount:tenant-a:workload-sa",
+                                "uid": "sa-uid",
+                                "groups": [
+                                    "system:serviceaccounts",
+                                    "system:serviceaccounts:tenant-a",
+                                    "system:authenticated"
+                                ]
+                            },
+                            "audiences": [audience]
+                        }
+                    })
+                } else if path == "/apis/sts.rustfs.com/v1alpha1/namespaces/tenant-a/policybindings"
+                {
+                    serde_json::json!({
+                        "apiVersion": "sts.rustfs.com/v1alpha1",
+                        "kind": "PolicyBindingList",
+                        "metadata": { "resourceVersion": "1" },
+                        "items": [{
+                            "apiVersion": "sts.rustfs.com/v1alpha1",
+                            "kind": "PolicyBinding",
+                            "metadata": {
+                                "name": "binding-a",
+                                "namespace": "tenant-a",
+                                "resourceVersion": "1"
+                            },
+                            "spec": {
+                                "application": {
+                                    "namespace": "tenant-a",
+                                    "serviceaccount": "workload-sa"
+                                },
+                                "policies": ["policy-a"]
+                            }
+                        }]
+                    })
+                } else if path == "/apis/rustfs.com/v1alpha1/namespaces/tenant-a/tenants/rustfs-a" {
+                    tenant_json.clone()
+                } else {
+                    serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "reason": "NotFound",
+                        "code": 404,
+                        "message": "not found"
+                    })
+                };
+                Ok::<_, Infallible>(
+                    HttpResponse::builder()
+                        .status(HttpStatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(KubeBody::from(
+                            serde_json::to_vec(&body).expect("mock response serializes"),
+                        ))
+                        .expect("mock response builds"),
+                )
+            }
+        });
+        let state = AppState::new("test-secret".to_string())
+            .with_kube_client(Client::new(service, "default"))
+            .with_cluster_domain("cluster.local")
+            .with_resource_namespaces(ResourceNamespaces::parse("allowed-scope").unwrap());
+        let form = crate::sts::types::AssumeRoleWithWebIdentityForm {
+            version: Some(STS_API_VERSION.to_string()),
+            action: Some(STS_WEB_IDENTITY_ACTION.to_string()),
+            web_identity_token: Some("sa-token".to_string()),
+            duration_seconds: Some("3600".to_string()),
+            policy: None,
+        };
+
+        let response = super::assume_role_with_web_identity(
+            state,
+            "tenant-a".to_string(),
+            "rustfs-a".to_string(),
+            form,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body should be readable");
+        let text = String::from_utf8(body.to_vec()).expect("response should be UTF-8");
+        assert!(text.contains("<Code>TenantNamespaceNotAllowed</Code>"));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|(method, path)| {
+                method == "POST" && path == "/apis/authentication.k8s.io/v1/tokenreviews"
+            }),
+            "STS request should reach TokenReview first: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(method, path)| {
+                method == "GET"
+                    && path == "/apis/sts.rustfs.com/v1alpha1/namespaces/tenant-a/policybindings"
+            }),
+            "STS request should list PolicyBindings: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(method, path)| {
+                method == "GET"
+                    && path == "/apis/rustfs.com/v1alpha1/namespaces/tenant-a/tenants/rustfs-a"
+            }),
+            "STS request should select the Tenant: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(_, path)| !path.contains("/secrets")),
+            "out-of-scope STS Tenant must not read any Secret: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sts_rejects_tenant_outside_discovery_scope_before_secret_reads() {
+        use kube::client::Body as KubeBody;
+        use std::convert::Infallible;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tower::service_fn;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let client = Client::new(
+            service_fn(move |_request: http::Request<KubeBody>| {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let body = serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "reason": "NotFound",
+                        "code": 404,
+                        "message": "not found"
+                    });
+                    Ok::<_, Infallible>(
+                        http::Response::builder()
+                            .status(http::StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .body(KubeBody::from(
+                                serde_json::to_vec(&body).expect("status serializes"),
+                            ))
+                            .expect("mock response builds"),
+                    )
+                }
+            }),
+            "default",
+        );
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.metadata.namespace = Some("outside-scope".to_string());
+        tenant.spec.creds_secret = Some(k8s_openapi::api::core::v1::LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+        tenant.spec.tls = Some(crate::types::v1alpha1::tls::TlsConfig {
+            mode: crate::types::v1alpha1::tls::TlsMode::External,
+            ..Default::default()
+        });
+
+        let scoped = ResourceNamespaces::parse("allowed-scope").unwrap();
+        let error = create_rustfs_admin_client(&client, &tenant, "cluster.local", &scoped)
+            .await
+            .err()
+            .expect("out-of-scope Tenant must be rejected");
+        assert_eq!(error, StsError::TenantNamespaceNotAllowed);
+        assert_eq!(error.code(), "TenantNamespaceNotAllowed");
+        assert_eq!(sts_error_status(&error), StatusCode::FORBIDDEN);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "out-of-scope Tenant must be rejected before any Secret read"
+        );
+
+        let unrestricted = ResourceNamespaces::default();
+        let error = create_rustfs_admin_client(&client, &tenant, "cluster.local", &unrestricted)
+            .await
+            .err()
+            .expect("missing credentials Secret still fails");
+        assert_eq!(error, StsError::InternalError);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "unrestricted discovery must attempt the credential Secret read"
+        );
     }
 
     struct MockStsRuntime {

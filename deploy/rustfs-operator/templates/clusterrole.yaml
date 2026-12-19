@@ -19,10 +19,12 @@ rules:
     resources: ["tenants/finalizers"]
     verbs: ["update"]
 
+  {{- if not .Values.discovery.resourceNamespaces }}
   # Referenced Secrets and ConfigMaps are watched cluster-wide but never mutated.
   - apiGroups: [""]
     resources: ["configmaps", "secrets"]
     verbs: ["get", "list", "watch"]
+  {{- end }}
 
   # Core resources managed by the operator
   - apiGroups: [""]

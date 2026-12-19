@@ -13,7 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */}}
-{{- if and .Values.rbac.create .Values.sts.enabled .Values.sts.tls.enabled .Values.sts.tls.auto -}}
+{{- if and .Values.rbac.create .Values.sts.enabled .Values.sts.tls.enabled -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -22,8 +22,8 @@ metadata:
   labels:
     {{- include "rustfs-operator.labels" . | nindent 4 }}
 rules:
-  # Kubernetes cannot restrict create by resourceNames. Keep this grant namespaced; all reads
-  # remain covered by the cluster-wide metadata watch rule.
+  {{- if .Values.sts.tls.auto }}
+  # Kubernetes cannot restrict create by resourceNames. Keep this grant namespaced.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
@@ -31,6 +31,13 @@ rules:
     resources: ["secrets"]
     resourceNames: ["sts-tls"]
     verbs: ["get", "update"]
+  {{- else }}
+  # The operator reads the provided TLS Secret at startup and during periodic reloads.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sts-tls"]
+    verbs: ["get"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

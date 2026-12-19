@@ -137,6 +137,14 @@ pub(super) async fn validate_tenant_prerequisites(
         return Err(e.into());
     }
 
+    // Block references in namespaces outside the configured discovery scope before
+    // any Secret or ConfigMap read can fail with a forbidden API response.
+    if let Err(e) = ctx.validate_resource_reference_scope(tenant) {
+        let status_error = StatusError::from_context_error(&e);
+        patch_status_error(ctx, tenant, &status_error).await;
+        return Err(e.into());
+    }
+
     // Validate credential Secret if configured.
     // This only validates the Secret exists and has required keys.
     // Actual credential injection happens via secretKeyRef in the StatefulSet.
@@ -1677,6 +1685,97 @@ mod tests {
             }
         ));
         assert_eq!(status_patches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn out_of_scope_references_block_before_secret_reads() {
+        use crate::cluster_dns::ClusterDomain;
+        use crate::resource_namespaces::ResourceNamespaces;
+        use http_body_util::BodyExt;
+        use std::sync::Mutex;
+
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.metadata.namespace = Some("outside-scope".to_string());
+        tenant.spec.creds_secret = Some(k8s_openapi::api::core::v1::LocalObjectReference {
+            name: "credentials".to_string(),
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let service = service_fn({
+            let tenant = tenant.clone();
+            let requests = Arc::clone(&requests);
+            move |request: Request<Body>| {
+                let tenant = tenant.clone();
+                let requests = Arc::clone(&requests);
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_string();
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone()));
+                    let is_status = path.ends_with("/tenants/test-tenant/status");
+                    assert!(
+                        is_status || path.contains("/events"),
+                        "out-of-scope references must not issue Kubernetes reads: {method} {path}"
+                    );
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    if is_status {
+                        assert_eq!(method, Method::PATCH);
+                        assert_eq!(payload["status"]["currentState"], "Blocked");
+                        assert!(
+                            payload["status"]["conditions"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|condition| {
+                                    condition["type"] == "SpecValid"
+                                        && condition["status"] == "False"
+                                        && condition["reason"] == "ResourceNamespaceNotAllowed"
+                                        && condition["message"]
+                                            .as_str()
+                                            .unwrap()
+                                            .contains("discovery.resourceNamespaces")
+                                })
+                        );
+                        Ok::<_, Infallible>(kube_response(
+                            StatusCode::OK,
+                            serde_json::to_value(&tenant).unwrap(),
+                        ))
+                    } else {
+                        Ok(kube_response(StatusCode::OK, payload))
+                    }
+                }
+            }
+        });
+        let ctx = Context::new_with_resource_namespaces(
+            Client::new(service, "default"),
+            ClusterDomain::default(),
+            ResourceNamespaces::parse("allowed-scope").unwrap(),
+        );
+
+        let error = validate_tenant_prerequisites(&ctx, &tenant)
+            .await
+            .expect_err("out-of-scope Tenant references must block reconciliation");
+        assert!(matches!(
+            error,
+            Error::Context {
+                source: crate::context::Error::ResourceNamespaceNotAllowed { namespace }
+            } if namespace == "outside-scope"
+        ));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path)| method == Method::PATCH && path.ends_with("/status")),
+            "blocked status must be patched: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(method, path)| method == Method::PATCH || path.contains("/events")),
+            "no Secret or ConfigMap read may happen before the scope error: {requests:?}"
+        );
     }
 
     fn operator_managed_fields() -> Vec<ManagedFieldsEntry> {
