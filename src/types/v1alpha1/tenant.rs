@@ -413,6 +413,22 @@ impl TenantSpec {
                     insert(&secret.name);
                 }
             }
+            for volume in &self.additional_volumes {
+                if let Some(name) = volume
+                    .secret
+                    .as_ref()
+                    .and_then(|source| source.secret_name.as_deref())
+                {
+                    insert(name);
+                }
+                if let Some(projected) = &volume.projected {
+                    for source in projected.sources.iter().flatten() {
+                        if let Some(secret) = &source.secret {
+                            insert(&secret.name);
+                        }
+                    }
+                }
+            }
             if let Some(secret) = &self.creds_secret {
                 insert(&secret.name);
             }
@@ -441,6 +457,51 @@ impl TenantSpec {
             names.extend(encryption.referenced_secret_names());
         }
         names
+    }
+
+    /// Returns ConfigMap names used by policies and environment values.
+    pub(crate) fn referenced_config_map_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut insert = |name: &str| {
+            if !name.is_empty() {
+                names.insert(name.to_string());
+            }
+        };
+
+        for policy in &self.policies {
+            insert(&policy.document.config_map_key_ref.name);
+        }
+        for bucket in &self.buckets {
+            if let Some(source) = bucket.policy.as_ref() {
+                insert(&source.config_map_key_ref.name);
+            }
+        }
+        for env in &self.env {
+            if let Some(config_map) = env
+                .value_from
+                .as_ref()
+                .and_then(|source| source.config_map_key_ref.as_ref())
+            {
+                insert(&config_map.name);
+            }
+        }
+        for volume in &self.additional_volumes {
+            if let Some(config_map) = &volume.config_map {
+                insert(&config_map.name);
+            }
+            if let Some(projected) = &volume.projected {
+                for source in projected.sources.iter().flatten() {
+                    if let Some(config_map) = &source.config_map {
+                        insert(&config_map.name);
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    pub(crate) fn has_secret_or_config_map_references(&self) -> bool {
+        !self.referenced_secret_names().is_empty() || !self.referenced_config_map_names().is_empty()
     }
 }
 
@@ -872,6 +933,75 @@ mod tests {
                 "vault-token".to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn referenced_config_map_names_cover_policy_bucket_and_env_sources() {
+        let spec: TenantSpec = serde_json::from_value(serde_json::json!({
+            "pools": [],
+            "policies": [{
+                "name": "readwrite",
+                "document": {
+                    "configMapKeyRef": { "name": "policy-document", "key": "policy.json" }
+                }
+            }],
+            "buckets": [{
+                "name": "app-data",
+                "policy": {
+                    "configMapKeyRef": { "name": "bucket-policy", "key": "policy.json" }
+                }
+            }],
+            "env": [{
+                "name": "RUSTFS_REGION",
+                "valueFrom": {
+                    "configMapKeyRef": { "name": "runtime-settings", "key": "region" }
+                }
+            }]
+        }))
+        .expect("TenantSpec should deserialize");
+
+        assert_eq!(
+            spec.referenced_config_map_names(),
+            BTreeSet::from([
+                "bucket-policy".to_string(),
+                "policy-document".to_string(),
+                "runtime-settings".to_string(),
+            ])
+        );
+        assert!(spec.has_secret_or_config_map_references());
+        let empty = TenantSpec::default();
+        assert!(!empty.has_secret_or_config_map_references());
+    }
+
+    #[test]
+    fn referenced_names_cover_additional_volume_secret_and_config_map_sources() {
+        let spec: TenantSpec = serde_json::from_value(serde_json::json!({
+            "pools": [],
+            "additionalVolumes": [
+                { "name": "secret-volume", "secret": { "secretName": "volume-secret" } },
+                { "name": "config-volume", "configMap": { "name": "volume-config" } },
+                {
+                    "name": "projected-volume",
+                    "projected": {
+                        "sources": [
+                            { "secret": { "name": "projected-secret" } },
+                            { "configMap": { "name": "projected-config" } }
+                        ]
+                    }
+                }
+            ]
+        }))
+        .expect("TenantSpec should deserialize");
+
+        assert_eq!(
+            spec.referenced_secret_names(),
+            BTreeSet::from(["projected-secret".to_string(), "volume-secret".to_string(),])
+        );
+        assert_eq!(
+            spec.referenced_config_map_names(),
+            BTreeSet::from(["projected-config".to_string(), "volume-config".to_string(),])
+        );
+        assert!(spec.has_secret_or_config_map_references());
     }
 
     fn statefulset_with_status(

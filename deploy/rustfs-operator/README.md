@@ -255,9 +255,10 @@ helm upgrade --install rustfs-operator deploy/rustfs-operator/ \
 | `operator.affinity` | Affinity rules for pod scheduling | `{}` |
 
 Chart-managed environment variables must not be duplicated in `operator.env`. Configure
-`OPERATOR_CLUSTER_DOMAIN`, `OPERATOR_NAMESPACE`, and the chart-managed `OPERATOR_STS_*` settings
-through their documented chart values so the Deployment, Service, generated certificate, and RBAC
-manifests remain consistent.
+`OPERATOR_CLUSTER_DOMAIN`, `OPERATOR_NAMESPACE`, `OPERATOR_DISCOVERY_RESOURCE_NAMESPACES` (through
+`discovery.resourceNamespaces`), and the chart-managed `OPERATOR_STS_*` settings through their
+documented chart values so the Deployment, Service, generated certificate, and RBAC manifests
+remain consistent.
 
 ### Operator STS Configuration
 
@@ -279,15 +280,17 @@ POST /sts/{tenantNamespace}/{tenantName}
 
 This differs from MinIO Operator's namespace-only route. A `PolicyBinding` still lives in the Tenant namespace, but the workload must call STS with both the Tenant namespace and the Tenant name.
 
-The STS service is HTTPS by default, and `sts.tls.auto=false` makes externally issued certificates the default ownership model. Pre-create the fixed `sts-tls` Secret in the operator namespace with `tls.crt`, `tls.key`, and `ca.crt`; startup fails with an actionable error when TLS is enabled and that Secret is absent. Update the Secret to rotate the certificate manually, and the operator hot-loads valid replacement material within five minutes while retaining the last valid configuration on refresh failures. The chart does not grant namespaced Secret write access in this mode.
+The STS service is HTTPS by default, and `sts.tls.auto=false` makes externally issued certificates the default ownership model. Pre-create the fixed `sts-tls` Secret in the operator namespace with `tls.crt`, `tls.key`, and `ca.crt`; startup fails with an actionable error when TLS is enabled and that Secret is absent. Update the Secret to rotate the certificate manually, and the operator hot-loads valid replacement material within five minutes while retaining the last valid configuration on refresh failures. In this mode the chart grants only namespaced `get` access to `sts-tls` and no Secret write access.
 
-Set `sts.tls.auto=true` explicitly for development or other deployments that accept an Operator-managed self-signed CA. The operator then creates `sts-tls` when missing and rotates invalid, legacy, or soon-to-expire managed material. Server certificates are valid for one year and rotate 30 days before expiry while retaining the same ten-year CA. The Operator-managed `sts-tls` Secret stores `ca.key` so leaf renewal can reuse the CA without breaking existing client trust; operations must keep this sensitive key within the intended security boundary when replicating or backing up the Secret. The CA is replaced only during legacy-policy migration or when it enters its own 30-day renewal window. Existing legacy Operator-managed Secrets do not contain `ca.key` and are replaced once after upgrade, so refresh every STS client's trusted `ca.crt` as part of that upgrade. Use the CA-expiry metric to plan a coordinated trust update when the ten-year CA approaches expiry. With `rbac.create=true`, the chart creates a namespaced Role that can create Secrets and update only `sts-tls`; the ClusterRole keeps all Secret and ConfigMap access read-only. If `rbac.create=false`, provide an equivalent Role and RoleBinding for the operator ServiceAccount: namespaced Secret `create`, plus `get` and `update` restricted to the `sts-tls` resource name.
+Set `sts.tls.auto=true` explicitly for development or other deployments that accept an Operator-managed self-signed CA. The operator then creates `sts-tls` when missing and rotates invalid, legacy, or soon-to-expire managed material. Server certificates are valid for one year and rotate 30 days before expiry while retaining the same ten-year CA. The Operator-managed `sts-tls` Secret stores `ca.key` so leaf renewal can reuse the CA without breaking existing client trust; operations must keep this sensitive key within the intended security boundary when replicating or backing up the Secret. The CA is replaced only during legacy-policy migration or when it enters its own 30-day renewal window. Existing legacy Operator-managed Secrets do not contain `ca.key` and are replaced once after upgrade, so refresh every STS client's trusted `ca.crt` as part of that upgrade. Use the CA-expiry metric to plan a coordinated trust update when the ten-year CA approaches expiry. With `rbac.create=true`, the chart creates a namespaced Role in the operator namespace that grants `get` on `sts-tls` whenever STS TLS is enabled; when `sts.tls.auto=true` it also grants namespaced Secret `create` and `update` restricted to `sts-tls`. The ClusterRole keeps all other Secret and ConfigMap access read-only. If `rbac.create=false`, provide an equivalent Role and RoleBinding for the operator ServiceAccount: namespaced Secret `get` restricted to the `sts-tls` resource name, plus namespaced Secret `create` and `update` on `sts-tls` when `sts.tls.auto=true`.
 
 Monitor `rustfs_operator_sts_tls_certificate_expiry_timestamp_seconds` and `rustfs_operator_sts_tls_ca_expiry_timestamp_seconds` and alert before either timestamp is reached.
 
 STS only issues credentials for TLS-enabled Tenants. For Tenant upstream calls, the operator selects the Tenant HTTPS service endpoint and trusts the CA recorded in `status.certificates.tls.caSecretRef`.
 
 When calling an mTLS-enabled Tenant (`caTrust.clientCaSecretRef`), the operator presents the Tenant's default certificate (`status.certificates.tls.serverSecretRef`) as its client certificate identity. If a Tenant requires a client certificate but `serverSecretRef` is unavailable, Operator STS rejects the request with HTTP 400 and `TenantTlsClientCertificateUnsupported`.
+
+Tenants whose namespace is outside `discovery.resourceNamespaces` are rejected with HTTP 403 and `TenantNamespaceNotAllowed` before credential or TLS Secrets are read.
 
 When `operator.serviceMonitor.enabled=true`, the chart creates scrape targets for both the operator observability endpoint and the Console API `/metrics` endpoint.
 
@@ -454,11 +457,21 @@ Policy ConfigMaps, user Secrets, and tier Secrets must live in the Tenant namesp
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `rbac.create` | Create RBAC resources | `true` |
+| `discovery.resourceNamespaces` | Namespaces where the operator watches and reads referenced Secret and ConfigMap metadata. Empty keeps cluster-wide access. | `[]` |
 | `serviceAccount.create` | Create service account | `true` |
 | `serviceAccount.name` | Service account name | `""` (auto-generated) |
 | `serviceAccount.annotations` | Service account annotations | `{}` |
 
-The generated ClusterRole grants only `get`, `list`, and `watch` for Secrets and ConfigMaps. STS auto TLS write access is isolated to a Role in the operator namespace.
+By default the generated ClusterRole grants only `get`, `list`, and `watch` for Secrets and ConfigMaps. Set `discovery.resourceNamespaces` to restrict Secret and ConfigMap discovery to specific namespaces. The chart then omits the cluster-wide Secret and ConfigMap rule and creates a namespaced Role and RoleBinding in each listed namespace. The operator watches Secret and ConfigMap metadata in those namespaces only and reports `ResourceNamespaceNotAllowed` on a Tenant whose namespace is outside the list when the Tenant references a Secret or ConfigMap. Tenant discovery and all other resources remain cluster-wide. The Console ClusterRole does not grant Secret or ConfigMap access. The STS TLS Role in the operator namespace keeps `get` access to `sts-tls` in both TLS ownership modes, so the operator namespace does not need to be listed unless its Tenants are managed. The chart sets `OPERATOR_DISCOVERY_RESOURCE_NAMESPACES` to the comma-separated list. For non-Helm deployments, set the same environment variable directly. If `rbac.create=false`, create equivalent Roles and RoleBindings for the operator ServiceAccount in the listed namespaces. When `cosiDriver.enabled=true`, the separately deployed COSI driver keeps its own cluster-wide Secret and ConfigMap Role for BucketAccess credentials and ownership records.
+
+```yaml
+discovery:
+  resourceNamespaces:
+    - rustfs-system
+    - rustfs-tenants
+```
+
+STS TLS access is isolated to a Role in the operator namespace: `get` on `sts-tls` when TLS is enabled, plus namespaced Secret `create` and `update` on `sts-tls` when `sts.tls.auto=true`.
 
 ### Other Configuration
 

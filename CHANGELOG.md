@@ -24,6 +24,7 @@ All notable changes to RustFS Operator are documented in this file. The format i
 
 ### Added
 
+- The Operator Helm chart accepts `discovery.resourceNamespaces` to restrict Secret and ConfigMap metadata discovery to selected namespaces. The chart replaces the cluster-wide Secret/ConfigMap read rule with namespaced Roles and RoleBindings, the operator controller watches and reads Secrets and ConfigMaps only in the listed namespaces (skipping tenant monitoring and STS credentials outside the scope), and Tenants outside the list report `ResourceNamespaceNotAllowed` when they reference a Secret or ConfigMap. The separately deployed COSI driver keeps its own cluster-wide Secret and ConfigMap Role when enabled. The chart also removes unused Secret and ConfigMap access from the Console ClusterRole and grants the operator namespaced `get` access to the `sts-tls` Secret whenever STS TLS is enabled.
 - Tenant `spec.podAnnotations` adds custom annotations to the Pod template of every storage pool.
 - The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
 - The Operator Helm chart can install the storage recording rules required by the main Grafana dashboard as a `PrometheusRule`. Set `dashboard.prometheusRule.enabled=true` to enable it; it is disabled by default and requires the Prometheus Operator CRDs. The rules are vendored from RustFS revision `7d8ba20`, the same revision as the dashboards.

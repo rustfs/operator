@@ -49,22 +49,8 @@ impl TenantReferences {
         let tenant_key = NamespacedName::new(namespace, tenant.metadata.name.as_deref()?)?;
         let mut references = Self::default();
 
-        for policy in &tenant.spec.policies {
-            references.insert_config_map(namespace, &policy.document.config_map_key_ref.name);
-        }
-        for bucket in &tenant.spec.buckets {
-            if let Some(source) = bucket.policy.as_ref() {
-                references.insert_config_map(namespace, &source.config_map_key_ref.name);
-            }
-        }
-        for env in &tenant.spec.env {
-            if let Some(config_map) = env
-                .value_from
-                .as_ref()
-                .and_then(|source| source.config_map_key_ref.as_ref())
-            {
-                references.insert_config_map(namespace, &config_map.name);
-            }
+        for config_map_name in tenant.spec.referenced_config_map_names() {
+            references.insert_config_map(namespace, &config_map_name);
         }
         for secret_name in tenant.spec.referenced_secret_names() {
             references.insert_secret(namespace, &secret_name);
@@ -358,6 +344,20 @@ mod tests {
                 },
                 ..Default::default()
             });
+        tenant.spec.additional_volumes = serde_json::from_value(serde_json::json!([
+            { "name": "secret-volume", "secret": { "secretName": "volume-secret" } },
+            { "name": "config-volume", "configMap": { "name": "volume-config" } },
+            {
+                "name": "projected-volume",
+                "projected": {
+                    "sources": [
+                        { "secret": { "name": "projected-secret" } },
+                        { "configMap": { "name": "projected-config" } }
+                    ]
+                }
+            }
+        ]))
+        .expect("additional volumes should deserialize");
         tenant.spec.encryption = Some(EncryptionConfig {
             kms_secret: Some(local_ref("vault-token")),
             local: Some(LocalKmsConfig {
@@ -406,6 +406,13 @@ mod tests {
             "tenant-a",
             "storage",
         );
+        for config_map in ["volume-config", "projected-config"] {
+            assert_single_ref(
+                &index.refs_for_config_map(Some("storage"), Some(config_map)),
+                "tenant-a",
+                "storage",
+            );
+        }
         for secret in [
             "credentials",
             "env-secret",
@@ -425,6 +432,8 @@ mod tests {
             "named-certificate",
             "named-ca",
             "named-client-ca",
+            "volume-secret",
+            "projected-secret",
         ] {
             assert_single_ref(
                 &index.refs_for_secret(Some("storage"), Some(secret)),

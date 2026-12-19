@@ -21,6 +21,12 @@ network:
   ipFamilyPolicy: ""
   ipFamilies: []
 
+# Secret and ConfigMap metadata discovery. By default the operator watches these
+# resources cluster-wide. Set resourceNamespaces to restrict watches and reads to
+# the listed namespaces; the chart then creates a Role and RoleBinding in each.
+discovery:
+  resourceNamespaces: []
+
 # Grafana dashboard provisioning. The chart publishes the bundled RustFS
 # dashboards as labeled ConfigMaps for discovery by a Grafana sidecar.
 dashboard:

@@ -21,6 +21,10 @@ use std::{
 
 const RESERVED_OPERATOR_ENV: &[(&str, &str)] = &[
     ("OPERATOR_CLUSTER_DOMAIN", "clusterDomain"),
+    (
+        "OPERATOR_DISCOVERY_RESOURCE_NAMESPACES",
+        "discovery.resourceNamespaces",
+    ),
     ("OPERATOR_METRICS_ENABLED", "operator.metrics.enabled"),
     ("OPERATOR_METRICS_PORT", "operator.metrics.port"),
     ("OPERATOR_NAMESPACE", "namespace"),
@@ -106,6 +110,7 @@ fn k8s_dev_manifests_expose_sts_service_and_rbac_permissions() {
         "rustfs-operator-sts-tls",
         "rustfs-system",
         "rustfs-operator",
+        true,
     );
     assert_yaml_documents_parse(&k8s_deploy, "operator-deployment");
     assert_yaml_documents_parse(&k8s_sts_svc, "operator-sts-service");
@@ -176,11 +181,17 @@ fn helm_sts_template_and_values_are_consistent() {
     assert!(helm_clusterrole.contains("tokenreviews"));
     assert!(helm_clusterrole.contains("resources: [\"configmaps\", \"secrets\"]"));
     assert!(helm_clusterrole.contains("verbs: [\"get\", \"list\", \"watch\"]"));
-    assert!(helm_sts_tls_role.contains(
+    assert!(
+        helm_sts_tls_role
+            .contains("if and .Values.rbac.create .Values.sts.enabled .Values.sts.tls.enabled -")
+    );
+    assert!(!helm_sts_tls_role.contains(
         "if and .Values.rbac.create .Values.sts.enabled .Values.sts.tls.enabled .Values.sts.tls.auto"
     ));
+    assert!(helm_sts_tls_role.contains("{{- if .Values.sts.tls.auto }}"));
     assert!(helm_sts_tls_role.contains("resourceNames: [\"sts-tls\"]"));
     assert!(helm_sts_tls_role.contains("verbs: [\"get\", \"update\"]"));
+    assert!(helm_sts_tls_role.contains("verbs: [\"get\"]"));
     assert!(!helm_sts_tls_role.contains("\"patch\""));
     assert!(!helm_sts_tls_role.contains("\"delete\""));
 
@@ -226,9 +237,12 @@ fn helm_template_renders_sts_enabled_disabled_and_rejects_external_plaintext() {
     }
     let default_documents = yaml_documents(&default_stdout, "helm-default-render");
     assert_reference_cluster_role_is_read_only(&default_documents, "rustfs-operator");
-    assert!(
-        find_document(&default_documents, "Role", "rustfs-operator-sts-tls").is_none(),
-        "default external STS TLS must not grant Secret write access"
+    assert_sts_tls_role_is_minimal(
+        &default_documents,
+        "rustfs-operator-sts-tls",
+        "default",
+        "rustfs-operator",
+        false,
     );
 
     let Some(auto_tls_render) = helm_template(&["--set", "sts.tls.auto=true"]) else {
@@ -247,6 +261,7 @@ fn helm_template_renders_sts_enabled_disabled_and_rejects_external_plaintext() {
         "rustfs-operator-sts-tls",
         "default",
         "rustfs-operator",
+        true,
     );
 
     let Some(disabled_render) = helm_template(&["--set", "sts.enabled=false"]) else {
@@ -323,6 +338,7 @@ fn helm_template_renders_sts_enabled_disabled_and_rejects_external_plaintext() {
         "rustfs-operator-sts-tls",
         "operators",
         "custom-operator",
+        true,
     );
 
     for &(name, value) in RESERVED_OPERATOR_ENV {
@@ -615,6 +631,7 @@ fn assert_sts_tls_role_is_minimal(
     name: &str,
     namespace: &str,
     service_account: &str,
+    auto: bool,
 ) {
     let role = find_document(documents, "Role", name)
         .unwrap_or_else(|| panic!("missing Role {namespace}/{name}"));
@@ -622,38 +639,58 @@ fn assert_sts_tls_role_is_minimal(
     let rules = role["rules"]
         .as_sequence()
         .expect("STS TLS Role rules must be a sequence");
-    assert_eq!(rules.len(), 2);
 
-    let create_rule = rules
-        .iter()
-        .find(|rule| yaml_strings(&rule["verbs"]) == BTreeSet::from(["create"]))
-        .expect("STS TLS Role must contain the namespaced Secret create grant");
-    assert_eq!(
-        yaml_strings(&create_rule["apiGroups"]),
-        BTreeSet::from([""])
-    );
-    assert_eq!(
-        yaml_strings(&create_rule["resources"]),
-        BTreeSet::from(["secrets"])
-    );
-    assert!(create_rule["resourceNames"].is_null());
+    if auto {
+        assert_eq!(rules.len(), 2);
 
-    let update_rule = rules
-        .iter()
-        .find(|rule| yaml_strings(&rule["resourceNames"]) == BTreeSet::from(["sts-tls"]))
-        .expect("STS TLS Role must scope updates to sts-tls");
-    assert_eq!(
-        yaml_strings(&update_rule["apiGroups"]),
-        BTreeSet::from([""])
-    );
-    assert_eq!(
-        yaml_strings(&update_rule["resources"]),
-        BTreeSet::from(["secrets"])
-    );
-    assert_eq!(
-        yaml_strings(&update_rule["verbs"]),
-        BTreeSet::from(["get", "update"])
-    );
+        let create_rule = rules
+            .iter()
+            .find(|rule| yaml_strings(&rule["verbs"]) == BTreeSet::from(["create"]))
+            .expect("STS TLS Role must contain the namespaced Secret create grant");
+        assert_eq!(
+            yaml_strings(&create_rule["apiGroups"]),
+            BTreeSet::from([""])
+        );
+        assert_eq!(
+            yaml_strings(&create_rule["resources"]),
+            BTreeSet::from(["secrets"])
+        );
+        assert!(create_rule["resourceNames"].is_null());
+
+        let update_rule = rules
+            .iter()
+            .find(|rule| yaml_strings(&rule["resourceNames"]) == BTreeSet::from(["sts-tls"]))
+            .expect("STS TLS Role must scope updates to sts-tls");
+        assert_eq!(
+            yaml_strings(&update_rule["apiGroups"]),
+            BTreeSet::from([""])
+        );
+        assert_eq!(
+            yaml_strings(&update_rule["resources"]),
+            BTreeSet::from(["secrets"])
+        );
+        assert_eq!(
+            yaml_strings(&update_rule["verbs"]),
+            BTreeSet::from(["get", "update"])
+        );
+    } else {
+        assert_eq!(
+            rules.len(),
+            1,
+            "external STS TLS must have only a namespaced Secret read grant"
+        );
+        let read_rule = &rules[0];
+        assert_eq!(yaml_strings(&read_rule["apiGroups"]), BTreeSet::from([""]));
+        assert_eq!(
+            yaml_strings(&read_rule["resources"]),
+            BTreeSet::from(["secrets"])
+        );
+        assert_eq!(
+            yaml_strings(&read_rule["resourceNames"]),
+            BTreeSet::from(["sts-tls"])
+        );
+        assert_eq!(yaml_strings(&read_rule["verbs"]), BTreeSet::from(["get"]));
+    }
 
     let binding = find_document(documents, "RoleBinding", name)
         .unwrap_or_else(|| panic!("missing RoleBinding {namespace}/{name}"));

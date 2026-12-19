@@ -16,17 +16,22 @@
 
 use crate::context::Context;
 use crate::reconcile::{error_policy, reconcile_rustfs};
+use crate::resource_namespaces::ResourceNamespaces;
 use crate::types::v1alpha1::policy_binding::PolicyBinding;
 use crate::types::v1alpha1::tenant::{RUSTFS_TENANT_LABEL, Tenant};
 use axum::{
     Router, body::Body, extract::State, http::StatusCode, middleware, response::IntoResponse,
     routing::get,
 };
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{
+    Stream, StreamExt, TryStreamExt,
+    stream::{self, BoxStream},
+};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use hyper_util::service::TowerToHyperService;
+use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1 as appsv1;
 use k8s_openapi::api::core::v1 as corev1;
 use k8s_openapi::api::policy::v1 as policyv1;
@@ -42,7 +47,9 @@ use kube::{Api, Client, CustomResourceExt, Resource, api::ListParams};
 use kube_leader_election::{
     LeaderCallbacks, LeaderElector, LeaderElectorConfig, LeaseLock, SystemClock,
 };
+use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -92,6 +99,7 @@ mod context;
 mod http_admission;
 pub mod metrics;
 pub mod reconcile;
+mod resource_namespaces;
 mod status;
 mod tenant_monitor;
 mod tenant_reference_index;
@@ -114,6 +122,13 @@ pub async fn run(options: ServerOptions) -> Result<(), Box<dyn std::error::Error
         cluster_domain = %cluster_domain.as_str(),
         "operator cluster DNS domain configured"
     );
+    let resource_namespaces = ResourceNamespaces::from_env()?;
+    if let Some(namespaces) = resource_namespaces.selected() {
+        info!(
+            namespaces = ?namespaces,
+            "restricting Secret and ConfigMap discovery to configured namespaces"
+        );
+    }
 
     let client = Client::try_default().await?;
     if operator_metrics_enabled() {
@@ -145,7 +160,8 @@ pub async fn run(options: ServerOptions) -> Result<(), Box<dyn std::error::Error
         let sts_port = operator_sts_port();
         let sts_state = crate::console::state::AppState::new(String::new())
             .with_kube_client(client.clone())
-            .with_cluster_domain(cluster_domain.as_str());
+            .with_cluster_domain(cluster_domain.as_str())
+            .with_resource_namespaces(resource_namespaces.clone());
         let sts_tls_config = crate::sts::tls::OperatorStsTlsConfig::from_env_with_cluster_domain(
             cluster_domain.as_str(),
         );
@@ -207,6 +223,7 @@ pub async fn run(options: ServerOptions) -> Result<(), Box<dyn std::error::Error
         let callbacks = ControllerCallbacks {
             client: client.clone(),
             cluster_domain: cluster_domain.clone(),
+            resource_namespaces: resource_namespaces.clone(),
         };
 
         let cancel = CancellationToken::new();
@@ -215,7 +232,13 @@ pub async fn run(options: ServerOptions) -> Result<(), Box<dyn std::error::Error
     } else {
         info!("starting with leader election disabled");
         metrics::set_operator_leader(true);
-        run_active_leader_tasks(client, CancellationToken::new(), cluster_domain).await;
+        run_active_leader_tasks(
+            client,
+            CancellationToken::new(),
+            cluster_domain,
+            resource_namespaces,
+        )
+        .await;
         metrics::set_operator_leader(false);
     }
 
@@ -227,6 +250,7 @@ async fn run_controller(
     client: Client,
     cancel: CancellationToken,
     cluster_domain: cluster_dns::ClusterDomain,
+    resource_namespaces: ResourceNamespaces,
 ) {
     let tenant_client = Api::<Tenant>::all(client.clone());
     let reference_index = Arc::new(tenant_reference_index::TenantReferenceIndex::default());
@@ -242,26 +266,19 @@ async fn run_controller(
             .inspect_ok(move |event| indexing_reference_index.apply_event(event)),
     ));
 
-    let context = Context::new_with_cluster_domain(client.clone(), cluster_domain);
+    let context = Context::new_with_resource_namespaces(
+        client.clone(),
+        cluster_domain,
+        resource_namespaces.clone(),
+    );
     let controller = Controller::for_stream(tenant_trigger, tenant_reader);
     // User-owned Secrets and ConfigMaps remain immutable. A dedicated, event-driven reverse index
     // supports shared resources without scanning every Tenant.
     let config_map_reference_index = reference_index.clone();
     let secret_reference_index = reference_index.clone();
-    let config_maps = relist_aware_touched_objects(
-        watcher::metadata_watcher(
-            Api::<corev1::ConfigMap>::all(client.clone()),
-            watcher::Config::default(),
-        )
-        .default_backoff(),
-    );
-    let secrets = relist_aware_touched_objects(
-        watcher::metadata_watcher(
-            Api::<corev1::Secret>::all(client.clone()),
-            watcher::Config::default(),
-        )
-        .default_backoff(),
-    );
+    let config_maps =
+        resource_metadata_stream::<corev1::ConfigMap>(client.clone(), &resource_namespaces);
+    let secrets = resource_metadata_stream::<corev1::Secret>(client.clone(), &resource_namespaces);
     let controller = controller
         .watches_stream(config_maps, move |config_map| {
             tenant_refs_for_config_map(config_map, &config_map_reference_index)
@@ -561,6 +578,84 @@ where
     )
 }
 
+fn resource_metadata_stream<K>(
+    client: Client,
+    resource_namespaces: &ResourceNamespaces,
+) -> BoxStream<'static, Result<PartialObjectMeta<K>, watcher::Error>>
+where
+    K: Resource<DynamicType = (), Scope = NamespaceResourceScope>
+        + Clone
+        + Debug
+        + DeserializeOwned
+        + Send
+        + 'static,
+{
+    let mut streams: Vec<BoxStream<'static, Result<PartialObjectMeta<K>, watcher::Error>>> =
+        Vec::new();
+    match resource_namespaces.selected() {
+        Some(namespaces) => {
+            for namespace in namespaces {
+                streams.push(scoped_resource_metadata_stream::<K>(
+                    client.clone(),
+                    namespace.clone(),
+                ));
+            }
+        }
+        None => {
+            let api = Api::<K>::all(client.clone());
+            streams.push(
+                relist_aware_touched_objects(
+                    watcher::metadata_watcher(api, watcher::Config::default()).default_backoff(),
+                )
+                .boxed(),
+            );
+        }
+    }
+    stream::select_all(streams).boxed()
+}
+
+/// Watch one namespace while containing its failures so a single broken namespace cannot
+/// stall the shared controller trigger stream.
+fn scoped_resource_metadata_stream<K>(
+    client: Client,
+    namespace: String,
+) -> BoxStream<'static, Result<PartialObjectMeta<K>, watcher::Error>>
+where
+    K: Resource<DynamicType = (), Scope = NamespaceResourceScope>
+        + Clone
+        + Debug
+        + DeserializeOwned
+        + Send
+        + 'static,
+{
+    let api = Api::<K>::namespaced(client, &namespace);
+    // Back off outside the relist wrapper: watcher Init markers are emitted before every
+    // list attempt and would otherwise reset the backoff after each failure.
+    let events =
+        relist_aware_touched_objects(watcher::metadata_watcher(api, watcher::Config::default()))
+            .default_backoff();
+    events
+        .filter_map(move |item| {
+            let namespace = namespace.clone();
+            async move {
+                match item {
+                    Ok(resource) => Some(Ok(resource)),
+                    Err(error) => {
+                        let kind = K::kind(&());
+                        warn!(
+                            %namespace,
+                            %kind,
+                            %error,
+                            "scoped resource metadata watch failed; keeping other watch streams active"
+                        );
+                        None
+                    }
+                }
+            }
+        })
+        .boxed()
+}
+
 async fn instrumented_reconcile_rustfs(
     tenant: Arc<Tenant>,
     ctx: Arc<Context>,
@@ -575,16 +670,19 @@ async fn run_active_leader_tasks(
     client: Client,
     cancel: CancellationToken,
     cluster_domain: cluster_dns::ClusterDomain,
+    resource_namespaces: ResourceNamespaces,
 ) {
     let tasks_cancel = CancellationToken::new();
     let controller_client = client.clone();
     let controller_cancel = tasks_cancel.clone();
     let controller_cluster_domain = cluster_domain.clone();
+    let monitor_resource_namespaces = resource_namespaces.clone();
     let mut controller_handle = tokio::spawn(async move {
         run_controller(
             controller_client,
             controller_cancel,
             controller_cluster_domain,
+            resource_namespaces,
         )
         .await;
     });
@@ -593,7 +691,13 @@ async fn run_active_leader_tasks(
         let monitor_cancel = tasks_cancel.clone();
         let monitor_cluster_domain = cluster_domain.as_str().to_string();
         Some(tokio::spawn(async move {
-            tenant_monitor::run(client, monitor_cancel, monitor_cluster_domain).await;
+            tenant_monitor::run(
+                client,
+                monitor_cancel,
+                monitor_cluster_domain,
+                monitor_resource_namespaces,
+            )
+            .await;
         }))
     } else {
         info!("tenant storage monitor disabled by OPERATOR_TENANT_MONITOR_ENABLED=false");
@@ -639,6 +743,7 @@ async fn stop_task(name: &str, mut handle: JoinHandle<()>) {
 struct ControllerCallbacks {
     client: Client,
     cluster_domain: cluster_dns::ClusterDomain,
+    resource_namespaces: ResourceNamespaces,
 }
 
 #[async_trait::async_trait]
@@ -646,7 +751,13 @@ impl LeaderCallbacks for ControllerCallbacks {
     async fn on_started_leading(&self, cancel: CancellationToken) {
         info!("acquired leader lease, starting active leader tasks");
         metrics::set_operator_leader(true);
-        run_active_leader_tasks(self.client.clone(), cancel, self.cluster_domain.clone()).await;
+        run_active_leader_tasks(
+            self.client.clone(),
+            cancel,
+            self.cluster_domain.clone(),
+            self.resource_namespaces.clone(),
+        )
+        .await;
         metrics::set_operator_leader(false);
     }
 
@@ -1847,6 +1958,368 @@ mod controller_watch_tests {
             ]
         );
         fs::remove_dir_all(&crd_dir).expect("test CRD directory should be removed");
+    }
+
+    async fn scoped_stream_records<K>(
+        listed_kind: &'static str,
+        item_kind: &'static str,
+        resource_segment: &'static str,
+    ) -> (Vec<String>, Vec<String>)
+    where
+        K: Resource<DynamicType = (), Scope = NamespaceResourceScope>
+            + Clone
+            + Debug
+            + DeserializeOwned
+            + Send
+            + 'static,
+    {
+        use http::{Request, Response, StatusCode};
+        use kube::client::Body;
+        use std::convert::Infallible;
+        use std::sync::Mutex;
+        use tower::service_fn;
+
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let recorded = paths.clone();
+        let client = Client::new(
+            service_fn(move |request: Request<Body>| {
+                let recorded = recorded.clone();
+                async move {
+                    let path = request.uri().path().to_string();
+                    let namespace = path
+                        .strip_prefix("/api/v1/namespaces/")
+                        .and_then(|rest| rest.split('/').next())
+                        .unwrap_or("default")
+                        .to_string();
+                    recorded.lock().unwrap().push(path);
+                    let body = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": listed_kind,
+                        "metadata": { "resourceVersion": "1" },
+                        "items": [{
+                            "apiVersion": "v1",
+                            "kind": item_kind,
+                            "metadata": {
+                                "name": "referenced",
+                                "namespace": namespace,
+                                "resourceVersion": "1"
+                            }
+                        }]
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&body).expect("mock response serializes"),
+                            ))
+                            .expect("mock response builds"),
+                    )
+                }
+            }),
+            "default",
+        );
+        let scope = ResourceNamespaces::parse("rustfs-tenants,rustfs-other").unwrap();
+        let mut stream = resource_metadata_stream::<K>(client, &scope);
+        let mut names = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut names = Vec::new();
+            while names.len() < 2 {
+                let event = stream
+                    .next()
+                    .await
+                    .expect("stream stays open")
+                    .expect("scoped item should decode");
+                names.push(format!(
+                    "{}/{}",
+                    event.metadata.namespace.as_deref().unwrap_or_default(),
+                    event.metadata.name.as_deref().unwrap_or_default()
+                ));
+            }
+            names
+        })
+        .await
+        .expect("scoped multi-namespace stream should produce relist items");
+        names.sort();
+
+        let paths = paths.lock().unwrap().clone();
+        for namespace in ["rustfs-tenants", "rustfs-other"] {
+            let expected = format!("/api/v1/namespaces/{namespace}/{resource_segment}");
+            assert!(
+                paths.iter().any(|path| path == &expected),
+                "scoped watcher must list {expected}: {paths:?}"
+            );
+        }
+        assert!(
+            paths
+                .iter()
+                .all(|path| !path.starts_with(&format!("/api/v1/{resource_segment}"))),
+            "scoped watcher must not list all namespaces: {paths:?}"
+        );
+        (names, paths)
+    }
+
+    #[tokio::test]
+    async fn scoped_resource_metadata_stream_routes_multiple_namespaces_for_secrets_and_config_maps()
+     {
+        let (names, _) =
+            scoped_stream_records::<corev1::Secret>("SecretList", "Secret", "secrets").await;
+        assert_eq!(
+            names,
+            vec![
+                "rustfs-other/referenced".to_string(),
+                "rustfs-tenants/referenced".to_string()
+            ]
+        );
+
+        let (names, _) =
+            scoped_stream_records::<corev1::ConfigMap>("ConfigMapList", "ConfigMap", "configmaps")
+                .await;
+        assert_eq!(
+            names,
+            vec![
+                "rustfs-other/referenced".to_string(),
+                "rustfs-tenants/referenced".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_resource_metadata_stream_contains_a_failing_namespace() {
+        use http::{Request, Response, StatusCode};
+        use kube::client::Body;
+        use std::convert::Infallible;
+        use std::sync::Mutex;
+        use tower::service_fn;
+
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let recorded = paths.clone();
+        let client = Client::new(
+            service_fn(move |request: Request<Body>| {
+                let recorded = recorded.clone();
+                async move {
+                    let path = request.uri().path().to_string();
+                    recorded.lock().unwrap().push(path.clone());
+                    if path.starts_with("/api/v1/namespaces/forbidden/") {
+                        let body = serde_json::json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "reason": "Forbidden",
+                            "code": 403,
+                            "message": "forbidden"
+                        });
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&body).expect("mock response serializes"),
+                                ))
+                                .expect("mock response builds"),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let body = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "SecretList",
+                        "metadata": { "resourceVersion": "1" },
+                        "items": [{
+                            "apiVersion": "v1",
+                            "kind": "Secret",
+                            "metadata": {
+                                "name": "credentials",
+                                "namespace": "allowed",
+                                "resourceVersion": "1"
+                            }
+                        }]
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&body).expect("mock response serializes"),
+                            ))
+                            .expect("mock response builds"),
+                    )
+                }
+            }),
+            "default",
+        );
+        let scope = ResourceNamespaces::parse("forbidden,allowed").unwrap();
+        let mut stream = resource_metadata_stream::<corev1::Secret>(client, &scope);
+
+        let event = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("healthy namespace must not be stalled by a failing namespace")
+            .expect("stream must stay open")
+            .expect("scoped watch errors must not be forwarded to the controller trigger");
+        assert_eq!(event.metadata.namespace.as_deref(), Some("allowed"));
+        assert!(
+            paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "/api/v1/namespaces/forbidden/secrets"),
+            "failing namespace should have been watched"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_relist_backoff_does_not_reset_on_watcher_init_markers() {
+        use kube::runtime::utils::Backoff;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackoff {
+            resets: Arc<AtomicUsize>,
+        }
+
+        impl Iterator for CountingBackoff {
+            type Item = Duration;
+
+            fn next(&mut self) -> Option<Duration> {
+                Some(Duration::from_millis(1))
+            }
+        }
+
+        impl Backoff for CountingBackoff {
+            fn reset(&mut self) {
+                self.resets.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let resets = Arc::new(AtomicUsize::new(0));
+        let events = stream::iter([
+            Ok::<_, watcher::Error>(watcher::Event::Init),
+            Err(watcher::Error::NoResourceVersion),
+            Ok(watcher::Event::Init),
+            Err(watcher::Error::NoResourceVersion),
+        ]);
+        let mut items = Box::pin(
+            relist_aware_touched_objects::<corev1::Secret, _>(events).backoff(CountingBackoff {
+                resets: Arc::clone(&resets),
+            }),
+        );
+
+        for _ in 0..2 {
+            assert!(
+                items
+                    .next()
+                    .await
+                    .expect("error should be forwarded")
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            0,
+            "watcher Init markers must not reset scoped watch backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_resource_metadata_stream_uses_namespaced_apis() {
+        use http::{Request, Response, StatusCode};
+        use kube::client::Body;
+        use std::convert::Infallible;
+        use std::sync::{Arc, Mutex};
+        use tower::service_fn;
+
+        fn recording_client(paths: Arc<Mutex<Vec<String>>>) -> Client {
+            Client::new(
+                service_fn(move |request: Request<Body>| {
+                    let paths = paths.clone();
+                    async move {
+                        let path = request.uri().path().to_string();
+                        let namespace = path
+                            .strip_prefix("/api/v1/namespaces/")
+                            .and_then(|rest| rest.split('/').next())
+                            .unwrap_or("default")
+                            .to_string();
+                        paths.lock().unwrap().push(path);
+                        let body = serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "SecretList",
+                            "metadata": { "resourceVersion": "1" },
+                            "items": [{
+                                "apiVersion": "v1",
+                                "kind": "Secret",
+                                "metadata": {
+                                    "name": "credentials",
+                                    "namespace": namespace,
+                                    "resourceVersion": "1"
+                                }
+                            }]
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&body).expect("mock response serializes"),
+                                ))
+                                .expect("mock response builds"),
+                        )
+                    }
+                }),
+                "default",
+            )
+        }
+
+        let scoped_paths = Arc::new(Mutex::new(Vec::new()));
+        let scoped = ResourceNamespaces::parse("rustfs-tenants").unwrap();
+        let mut scoped_stream = resource_metadata_stream::<corev1::Secret>(
+            recording_client(scoped_paths.clone()),
+            &scoped,
+        );
+        let event = tokio::time::timeout(Duration::from_secs(2), scoped_stream.next())
+            .await
+            .expect("scoped stream should produce a relist item")
+            .expect("scoped stream should yield one item")
+            .expect("scoped item should decode");
+        assert_eq!(event.metadata.name.as_deref(), Some("credentials"));
+        assert_eq!(event.metadata.namespace.as_deref(), Some("rustfs-tenants"));
+        {
+            let paths = scoped_paths.lock().unwrap();
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path == "/api/v1/namespaces/rustfs-tenants/secrets"),
+                "scoped watcher must list the configured namespace: {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| !path.starts_with("/api/v1/secrets")),
+                "scoped watcher must not list all namespaces: {paths:?}"
+            );
+        }
+
+        let cluster_paths = Arc::new(Mutex::new(Vec::new()));
+        let cluster = ResourceNamespaces::default();
+        let mut cluster_stream = resource_metadata_stream::<corev1::Secret>(
+            recording_client(cluster_paths.clone()),
+            &cluster,
+        );
+        let event = tokio::time::timeout(Duration::from_secs(2), cluster_stream.next())
+            .await
+            .expect("cluster-wide stream should produce a relist item")
+            .expect("cluster-wide stream should yield one item")
+            .expect("cluster-wide item should decode");
+        assert_eq!(event.metadata.name.as_deref(), Some("credentials"));
+        {
+            let paths = cluster_paths.lock().unwrap();
+            assert!(
+                paths.iter().any(|path| path == "/api/v1/secrets"),
+                "default watcher must list cluster-wide Secrets: {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| !path.starts_with("/api/v1/namespaces/")),
+                "default watcher must not use namespaced APIs: {paths:?}"
+            );
+        }
     }
 
     fn tenant_owner_ref(name: &str) -> metav1::OwnerReference {

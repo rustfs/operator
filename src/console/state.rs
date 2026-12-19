@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::cluster_dns;
+use crate::resource_namespaces::ResourceNamespaces;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use kube::Client;
 use ring::{
@@ -53,6 +54,9 @@ pub struct AppState {
     /// Kubernetes cluster DNS domain used by handlers that call Tenant services.
     pub cluster_domain: Arc<String>,
 
+    /// Namespaces whose Secrets the operator is allowed to read.
+    pub(crate) resource_namespaces: ResourceNamespaces,
+
     sessions: Arc<Mutex<HashMap<String, Arc<StoredSession>>>>,
 }
 
@@ -70,6 +74,7 @@ impl AppState {
             jwt_secret: Arc::new(jwt_secret),
             kube_client: None,
             cluster_domain: Arc::new(cluster_dns::DEFAULT_CLUSTER_DOMAIN.to_string()),
+            resource_namespaces: ResourceNamespaces::default(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -82,6 +87,14 @@ impl AppState {
 
     pub fn with_cluster_domain(mut self, cluster_domain: &str) -> Self {
         self.cluster_domain = Arc::new(cluster_domain.to_string());
+        self
+    }
+
+    pub(crate) fn with_resource_namespaces(
+        mut self,
+        resource_namespaces: ResourceNamespaces,
+    ) -> Self {
+        self.resource_namespaces = resource_namespaces;
         self
     }
 
@@ -383,6 +396,7 @@ mod tests {
             jwt_secret: Arc::new("second-secret".to_string()),
             kube_client: None,
             cluster_domain: first_replica.cluster_domain.clone(),
+            resource_namespaces: first_replica.resource_namespaces.clone(),
             sessions: first_replica.sessions.clone(),
         };
         let token = first_replica

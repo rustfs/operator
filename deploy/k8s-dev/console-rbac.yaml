@@ -22,7 +22,7 @@ rules:
     resources: ["namespaces"]
     verbs: ["get", "list", "create"]
   - apiGroups: [""]
-    resources: ["services", "configmaps", "secrets"]
+    resources: ["services"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods"]

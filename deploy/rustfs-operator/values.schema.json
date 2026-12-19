@@ -109,6 +109,22 @@
           "$ref": "#/definitions/admission"
         }
       }
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resourceNamespaces": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Namespaces where the operator watches and reads referenced Secret and ConfigMap metadata. Empty keeps cluster-wide discovery.",
+          "items": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          }
+        }
+      }
     }
   },
   "definitions": {
