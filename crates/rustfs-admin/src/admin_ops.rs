@@ -23,10 +23,10 @@ use super::helpers::{
     is_absent_resource, parse_tiers, uri_encode,
 };
 use super::{
-    ADD_CANNED_POLICY_PATH, ADD_USER_PATH, ADMIN_SIGNING_SERVICE, INFO_CANNED_POLICY_PATH,
-    JSON_CONTENT_TYPE, LIST_CANNED_POLICIES_PATH, REMOVE_USER_PATH, RustfsAdminClient,
-    RustfsClientError, RustfsServerInfo, RustfsServerInfoResponse, RustfsTier, RustfsTierConfig,
-    RustfsUserInfo, SERVER_INFO_PATH, SET_POLICY_PATH, TIER_PATH, USER_INFO_PATH,
+    ADD_CANNED_POLICY_PATH, ADD_USER_PATH, INFO_CANNED_POLICY_PATH, JSON_CONTENT_TYPE,
+    LIST_CANNED_POLICIES_PATH, REMOVE_USER_PATH, RustfsAdminClient, RustfsClientError,
+    RustfsServerInfo, RustfsServerInfoResponse, RustfsTier, RustfsTierConfig, RustfsUserInfo,
+    SERVER_INFO_PATH, SET_POLICY_PATH, TIER_PATH, USER_INFO_PATH,
 };
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -69,36 +69,9 @@ impl RustfsAdminClient {
         }
 
         let query = build_canonical_query(&[("name", policy_name)]);
-        let path = INFO_CANNED_POLICY_PATH;
-        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
-        let url = if query.is_empty() {
-            url
-        } else {
-            format!("{url}?{query}")
-        };
-
-        let signed = self.sign_request("GET", path, &query, "", None, ADMIN_SIGNING_SERVICE)?;
-        let host = self.host()?;
-
-        let response = self
-            .http_client
-            .get(url)
-            .header("x-amz-date", &signed.amz_date)
-            .header("x-amz-content-sha256", &signed.payload_hash)
-            .header("authorization", &signed.authorization)
-            .header("host", host)
-            .send()
-            .await
-            .map_err(|_| RustfsClientError::RequestFailed)?;
-
-        if !response.status().is_success() {
-            return Err(RustfsClientError::unexpected_response(response).await);
-        }
-
-        let body = response
-            .text()
-            .await
-            .map_err(|_| RustfsClientError::RequestFailed)?;
+        let body = self
+            .send_admin_request("GET", INFO_CANNED_POLICY_PATH, &query, "", None)
+            .await?;
 
         extract_canned_policy_document(&body)
     }
@@ -116,31 +89,15 @@ impl RustfsAdminClient {
             .map_err(|_| RustfsClientError::InvalidPolicyDocument)?;
 
         let query = build_canonical_query(&[("name", policy_name)]);
-        let path = ADD_CANNED_POLICY_PATH;
-        let url = format!("{}{}?{query}", self.base_url.trim_end_matches('/'), path);
-
-        let signed = self.sign_request(
-            "PUT",
-            path,
-            &query,
-            policy_document,
-            Some(JSON_CONTENT_TYPE),
-            ADMIN_SIGNING_SERVICE,
-        )?;
-        let host = self.host()?;
-
         let response = self
-            .http_client
-            .put(url)
-            .header("x-amz-date", &signed.amz_date)
-            .header("x-amz-content-sha256", &signed.payload_hash)
-            .header("authorization", &signed.authorization)
-            .header("host", host)
-            .header("content-type", JSON_CONTENT_TYPE)
-            .body(policy_document.to_string())
-            .send()
-            .await
-            .map_err(|_| RustfsClientError::RequestFailed)?;
+            .send_admin_response(
+                "PUT",
+                ADD_CANNED_POLICY_PATH,
+                &query,
+                policy_document,
+                Some(JSON_CONTENT_TYPE),
+            )
+            .await?;
 
         if !response.status().is_success() {
             return Err(RustfsClientError::unexpected_response(response).await);
@@ -284,21 +241,9 @@ impl RustfsAdminClient {
         }
 
         let query = build_canonical_query(&[("accessKey", access_key)]);
-        let path = USER_INFO_PATH;
-        let url = format!("{}{}?{query}", self.base_url.trim_end_matches('/'), path);
-        let signed = self.sign_request("GET", path, &query, "", None, ADMIN_SIGNING_SERVICE)?;
-        let host = self.host()?;
-
         let response = self
-            .http_client
-            .get(url)
-            .header("x-amz-date", &signed.amz_date)
-            .header("x-amz-content-sha256", &signed.payload_hash)
-            .header("authorization", &signed.authorization)
-            .header("host", host)
-            .send()
-            .await
-            .map_err(|_| RustfsClientError::RequestFailed)?;
+            .send_admin_response("GET", USER_INFO_PATH, &query, "", None)
+            .await?;
 
         if response.status().is_success() {
             let body = response
@@ -393,21 +338,9 @@ impl RustfsAdminClient {
         }
 
         let query = build_canonical_query(&[("accessKey", access_key)]);
-        let path = REMOVE_USER_PATH;
-        let url = format!("{}{}?{query}", self.base_url.trim_end_matches('/'), path);
-        let signed = self.sign_request("DELETE", path, &query, "", None, ADMIN_SIGNING_SERVICE)?;
-        let host = self.host()?;
-
         let response = self
-            .http_client
-            .delete(url)
-            .header("x-amz-date", &signed.amz_date)
-            .header("x-amz-content-sha256", &signed.payload_hash)
-            .header("authorization", &signed.authorization)
-            .header("host", host)
-            .send()
-            .await
-            .map_err(|_| RustfsClientError::RequestFailed)?;
+            .send_admin_response("DELETE", REMOVE_USER_PATH, &query, "", None)
+            .await?;
 
         if response.status().is_success() {
             return Ok(());

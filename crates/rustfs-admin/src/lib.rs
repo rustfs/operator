@@ -536,6 +536,11 @@ struct SignedRequest {
     authorization: String,
 }
 
+struct ManagementEndpoint {
+    origin: url::Url,
+    http_client: HttpClient,
+}
+
 /// RustFS admin/STS client.
 pub struct RustfsAdminClient {
     base_url: String,
@@ -543,6 +548,7 @@ pub struct RustfsAdminClient {
     secret_key: String,
     region: String,
     http_client: HttpClient,
+    management: Option<ManagementEndpoint>,
 }
 
 fn default_http_client() -> HttpClient {
@@ -586,7 +592,57 @@ impl RustfsAdminClient {
         ca_pem: Option<&[u8]>,
         client_cert_and_key: Option<(&[u8], &[u8])>,
     ) -> Result<Self, RustfsClientError> {
-        let mut builder = HttpClient::builder()
+        let http_client =
+            Self::build_http_client(HttpClient::builder(), ca_pem, client_cert_and_key)?;
+        Ok(Self::new_with_base_url_and_http_client(
+            base_url,
+            access_key,
+            secret_key,
+            http_client,
+        ))
+    }
+
+    /// Route Admin API requests to a dedicated HTTP(S) origin and connection pool.
+    /// S3 and STS requests continue to use the original endpoint.
+    ///
+    /// # Errors
+    /// Returns an error if the URL is not an HTTP(S) origin or the TLS material is invalid.
+    pub fn with_management_endpoint(
+        mut self,
+        base_url: impl AsRef<str>,
+        ca_pem: Option<&[u8]>,
+        client_cert_and_key: Option<(&[u8], &[u8])>,
+    ) -> Result<Self, RustfsClientError> {
+        let origin = url::Url::parse(base_url.as_ref())
+            .map_err(|_| RustfsClientError::RequestBuildFailed)?;
+        if !matches!(origin.scheme(), "http" | "https")
+            || origin.host().is_none()
+            || origin.path() != "/"
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            return Err(RustfsClientError::RequestBuildFailed);
+        }
+        let http_client = Self::build_http_client(
+            HttpClient::builder().redirect(reqwest::redirect::Policy::none()),
+            ca_pem,
+            client_cert_and_key,
+        )?;
+        self.management = Some(ManagementEndpoint {
+            origin,
+            http_client,
+        });
+        Ok(self)
+    }
+
+    fn build_http_client(
+        builder: reqwest::ClientBuilder,
+        ca_pem: Option<&[u8]>,
+        client_cert_and_key: Option<(&[u8], &[u8])>,
+    ) -> Result<HttpClient, RustfsClientError> {
+        let mut builder = builder
             .connect_timeout(ADMIN_HTTP_CONNECT_TIMEOUT)
             .timeout(ADMIN_HTTP_REQUEST_TIMEOUT);
         if let Some(ca_pem) = ca_pem {
@@ -607,16 +663,9 @@ impl RustfsAdminClient {
                 .map_err(|_| RustfsClientError::TlsClientBuildFailed)?;
             builder = builder.identity(identity);
         }
-        let http_client = builder
+        builder
             .build()
-            .map_err(|_| RustfsClientError::TlsClientBuildFailed)?;
-
-        Ok(Self::new_with_base_url_and_http_client(
-            base_url,
-            access_key,
-            secret_key,
-            http_client,
-        ))
+            .map_err(|_| RustfsClientError::TlsClientBuildFailed)
     }
 
     pub fn new_with_base_url_and_http_client(
@@ -631,6 +680,7 @@ impl RustfsAdminClient {
             secret_key: secret_key.into(),
             region: "us-east-1".to_string(),
             http_client,
+            management: None,
         }
     }
 }

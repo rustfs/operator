@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cluster_dns;
 use crate::console::{
     error::{self, Error, Result},
     handlers::cluster::{
@@ -20,16 +21,17 @@ use crate::console::{
     },
     models::tenant::tenant_status_summary,
     models::topology::*,
-    state::Claims,
+    state::{AppState, Claims},
 };
 use crate::types::v1alpha1::{status::pool::PoolState, tenant::Tenant};
-use axum::{Extension, Json};
+use axum::{Extension, Json, extract::State};
 use k8s_openapi::api::core::v1 as corev1;
 use kube::{Api, Client, ResourceExt, api::ListParams};
 use std::collections::BTreeMap;
 
 /// Aggregated topology for the dashboard (nodes, namespaces, tenants, pods).
 pub async fn get_topology_overview(
+    State(app): State<AppState>,
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<TopologyOverviewResponse>> {
     let client = create_client(&claims).await?;
@@ -266,9 +268,25 @@ pub async fn get_topology_overview(
                         })
                         .sum();
 
-                    let endpoint = Some(format!("http://{}-io.{}.svc:9000", name, namespace));
-                    let console_endpoint =
-                        Some(format!("http://{}-console.{}.svc:9001", name, namespace));
+                    let (endpoint, console_endpoint) =
+                        if t.spec.tls.as_ref().is_some_and(|tls| tls.is_enabled()) {
+                            let data_host = cluster_dns::service_fqdn(
+                                &t.headless_service_name(),
+                                &namespace,
+                                &app.cluster_domain,
+                            );
+                            let management_host =
+                                t.management_service_fqdn(&namespace, &app.cluster_domain);
+                            (
+                                format!("https://{data_host}:9000"),
+                                format!("https://{management_host}:9001"),
+                            )
+                        } else {
+                            (
+                                format!("http://{name}-io.{namespace}.svc:9000"),
+                                format!("http://{name}-console.{namespace}.svc:9001"),
+                            )
+                        };
 
                     // Attach pods collected earlier
                     let key = (namespace.clone(), name.clone());
@@ -289,8 +307,8 @@ pub async fn get_topology_overview(
                             replicas: total_replicas,
                             capacity: format_storage_bytes(total_capacity_bytes),
                             capacity_bytes: total_capacity_bytes,
-                            endpoint,
-                            console_endpoint,
+                            endpoint: Some(endpoint),
+                            console_endpoint: Some(console_endpoint),
                         },
                         pools: Some(pools),
                         pods: tenant_pods,

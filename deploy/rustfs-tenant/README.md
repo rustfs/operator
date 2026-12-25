@@ -79,6 +79,7 @@ has no `appVersion`: it does not select a RustFS image through chart metadata.
 | `tenant.metadata.name` | Tenant name; defaults to release name; DNS-1035, max 55 characters |
 | `tenant.metadata.labels`, `annotations` | Native metadata maps for the Tenant |
 | `tenant.spec` | Native Tenant spec, rendered without `tpl` evaluation or environment injection |
+| `tenant.spec.adminApiEndpoint` | Use `management` for Admin requests on the dedicated Service. Defaults to `s3` for older tenants. S3 and STS keep using the data endpoint. |
 | `tenant.spec.readinessProbe` | Optional readiness timing fields; the Operator supplies defaults and the health endpoint |
 | `ingress.api`, `ingress.console` | Independent Ingress settings; disabled by default |
 | `ingress.*.hosts` | Explicit DNS hostnames; no catch-all rule |
@@ -95,6 +96,8 @@ Namespace comes from `--namespace`. Services are always `<tenant>-io:9000` and
 `/` with prefix matching. The chart does not add rewrites, shared Gateways, DNS,
 certificates, arbitrary extra resources, or controller-specific policies.
 Use separate standard manifests for advanced platform policies.
+
+For an existing tenant, upgrade the Operator and Tenant CRD first. Keep the Admin endpoint set to `s3` while rolling out the RustFS image that supports the management listener. For TLS tenants, opt-in requires the default certificate to cover `<tenant>-console.<namespace>.svc.<cluster-domain>`. Managed certificates include that name when generated DNS names are enabled. If you manage the certificate separately, add the name and deploy the updated certificate before switching the tenant to `management`.
 
 Helm merges maps but **replaces lists**, including `tenant.spec.pools` and `env`.
 Keep the complete desired lists in your values file. Clearing a default map uses

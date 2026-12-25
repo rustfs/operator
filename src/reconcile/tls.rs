@@ -540,6 +540,18 @@ async fn reconcile_cert_manager_tls(
         ) {
             return tls_validation_blocked(ctx, tenant, config, failure).await;
         }
+        if entry.default
+            && !config.require_san_match
+            && let Some(name) = management_tls_dns_name(&san_budget)
+            && let Err(failure) = validate_tls_secret_san_match_with_budget(
+                &secret_name,
+                &cert_bytes,
+                &[name],
+                &mut runtime_budget,
+            )
+        {
+            return tls_validation_blocked(ctx, tenant, config, failure).await;
+        }
 
         observed.push(ObservedTlsCertificate {
             entry,
@@ -1343,9 +1355,6 @@ fn certificate_dns_names(
     hosts: &[String],
     include_generated_dns_names: bool,
 ) -> Vec<String> {
-    let tenant = san_budget.tenant();
-    let namespace = san_budget.namespace();
-    let cluster_domain = san_budget.cluster_domain();
     let mut names = BTreeSet::new();
     names.extend(hosts.iter().filter(|name| !name.is_empty()).cloned());
     names.extend(
@@ -1356,32 +1365,7 @@ fn certificate_dns_names(
             .cloned(),
     );
     if include_generated_dns_names {
-        let tenant_name = tenant.name();
-        let io_service = format!("{tenant_name}-io");
-        let headless_service = tenant.headless_service_name();
-        names.insert(format!("{io_service}.{namespace}.svc"));
-        names.insert(cluster_dns::service_fqdn(
-            &io_service,
-            namespace,
-            cluster_domain,
-        ));
-        names.insert(format!("{headless_service}.{namespace}.svc"));
-        names.insert(cluster_dns::service_fqdn(
-            &headless_service,
-            namespace,
-            cluster_domain,
-        ));
-        for pool in &tenant.spec.pools {
-            for ordinal in 0..pool.servers.max(0) {
-                let pod_name = format!("{tenant_name}-{}-{ordinal}", pool.name);
-                names.insert(cluster_dns::pod_fqdn(
-                    &pod_name,
-                    &headless_service,
-                    namespace,
-                    cluster_domain,
-                ));
-            }
-        }
+        names.extend(generated_dns_names(san_budget));
     }
     names.into_iter().collect()
 }
@@ -1513,6 +1497,12 @@ mod san_budget {
             } else if include_generated {
                 status.merge(generated)?;
             }
+            if entry.default
+                && (config.is_internode_https_enabled() || !include_generated)
+                && tenant.spec.uses_management_endpoint()
+            {
+                status.add_name(&tenant.management_service_fqdn(namespace, cluster_domain))?;
+            }
             validate_list(
                 &format!("TLS status for certificate '{}'", entry.name),
                 status,
@@ -1529,12 +1519,17 @@ mod san_budget {
             }
 
             if entry.cert_manager.manage_certificate
-                && config.is_internode_https_enabled()
                 && entry.default
                 && !include_generated
+                && (config.is_internode_https_enabled() || tenant.spec.uses_management_endpoint())
             {
                 coverage_lookups = checked_add(coverage_lookups, custom.names)?;
-                coverage_lookups = checked_add(coverage_lookups, required.names)?;
+                if config.is_internode_https_enabled() {
+                    coverage_lookups = checked_add(coverage_lookups, required.names)?;
+                }
+                if tenant.spec.uses_management_endpoint() {
+                    coverage_lookups = checked_add(coverage_lookups, 1)?;
+                }
             }
             if config.require_san_match {
                 coverage_lookups = checked_add(coverage_lookups, status.names)?;
@@ -1726,6 +1721,9 @@ mod san_budget {
         ] {
             estimate.add_name(&name)?;
         }
+        if tenant.spec.uses_management_endpoint() {
+            estimate.add_name(&tenant.management_service_fqdn(namespace, cluster_domain))?;
+        }
         add_pod_names(&mut estimate, tenant, namespace, cluster_domain, false)?;
         Ok(estimate)
     }
@@ -1860,8 +1858,11 @@ mod san_budget {
 
         #[test]
         fn generated_name_estimate_conservatively_covers_serialized_output() {
+            use crate::types::v1alpha1::tenant::AdminApiEndpoint;
+
             let mut tenant = crate::tests::create_test_tenant(None, None);
             tenant.metadata.name = Some("tenant-a".to_string());
+            tenant.spec.admin_api_endpoint = Some(AdminApiEndpoint::Management);
             for servers in [101, 1000, 8192] {
                 tenant.spec.pools[0].servers = servers;
                 let budget = token(&tenant, "storage", cluster_dns::DEFAULT_CLUSTER_DOMAIN);
@@ -1872,6 +1873,11 @@ mod san_budget {
                 )
                 .expect("estimate should succeed");
                 let generated = super::super::generated_dns_names(&budget);
+                assert!(
+                    generated
+                        .iter()
+                        .any(|name| name == "tenant-a-console.storage.svc.cluster.local")
+                );
                 let serialized = serde_json::to_vec(&generated).expect("SAN list should serialize");
 
                 assert_eq!(estimate.names, generated.len() as u64);
@@ -2034,12 +2040,14 @@ fn validate_managed_certificate_san_config(
     config: &TlsConfig,
     entry: &TlsCertificateEntry,
 ) -> Result<(), TlsValidationFailure> {
-    if !config.is_internode_https_enabled() || !entry.default || include_generated_dns_names(entry)
-    {
+    if !entry.default || include_generated_dns_names(entry) {
         return Ok(());
     }
 
-    let generated_names = required_tls_dns_names(san_budget);
+    let management_name = management_tls_dns_name(san_budget);
+    if !config.is_internode_https_enabled() && management_name.is_none() {
+        return Ok(());
+    }
     let configured_names =
         certificate_dns_names(san_budget, &entry.cert_manager, &entry.hosts, false)
             .into_iter()
@@ -2048,6 +2056,21 @@ fn validate_managed_certificate_san_config(
         configured_names.iter().map(String::as_str),
         "configured TLS DNS names",
     )?;
+    if let Some(name) = management_name
+        && !configured_coverage.covers(&name)
+    {
+        return Err(TlsValidationFailure {
+            reason: Reason::CertificateInvalid,
+            message: format!(
+                "spec.tls certificate '{}' must cover management DNS name '{}' when adminApiEndpoint=management",
+                entry.name, name
+            ),
+        });
+    }
+    if !config.is_internode_https_enabled() {
+        return Ok(());
+    }
+    let generated_names = required_tls_dns_names(san_budget);
     let missing_name = generated_names
         .iter()
         .find(|name| !configured_coverage.covers(name));
@@ -2085,7 +2108,17 @@ fn san_validation_dns_names(
     } else if include_generated_dns_names(entry) {
         names.extend(generated_dns_names(san_budget));
     }
+    if entry.default {
+        names.extend(management_tls_dns_name(san_budget));
+    }
     names.into_iter().collect()
+}
+
+fn management_tls_dns_name(san_budget: &ValidatedTlsSanBudget<'_>) -> Option<String> {
+    let tenant = san_budget.tenant();
+    tenant.spec.uses_management_endpoint().then(|| {
+        tenant.management_service_fqdn(san_budget.namespace(), san_budget.cluster_domain())
+    })
 }
 
 fn required_tls_dns_names(san_budget: &ValidatedTlsSanBudget<'_>) -> Vec<String> {
@@ -2125,6 +2158,7 @@ fn generated_dns_names(san_budget: &ValidatedTlsSanBudget<'_>) -> Vec<String> {
     let tenant_name = tenant.name();
     let io_service = format!("{tenant_name}-io");
     let headless_service = tenant.headless_service_name();
+    names.extend(management_tls_dns_name(san_budget));
     names.insert(format!("{io_service}.{namespace}.svc"));
     names.insert(cluster_dns::service_fqdn(
         &io_service,
