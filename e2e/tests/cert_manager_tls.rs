@@ -703,10 +703,35 @@ fn mtls_tls_plan_projects_client_identity_and_uses_tcp_and_exec_probes() -> Resu
         "default mTLS readiness probe should present the mounted client key"
     );
     ensure!(
+        readiness_command.windows(2).any(|w| {
+            w == [
+                "--cacert",
+                &format!("{DEFAULT_TLS_MOUNT_PATH}/{RUSTFS_CA_FILE}"),
+            ]
+        }),
+        "default mTLS readiness probe should verify the server with the mounted CA"
+    );
+    let server_name = format!(
+        "{}-hl.{}.svc.cluster.local",
+        tenant.name(),
+        tenant.namespace()?
+    );
+    ensure!(
         readiness_command
+            .windows(2)
+            .any(|w| w == ["--resolve", &format!("{server_name}:9000:127.0.0.1")]),
+        "default mTLS readiness probe should connect to its local data listener"
+    );
+    ensure!(
+        readiness_command.last().map(String::as_str)
+            == Some(format!("https://{server_name}:9000/health/ready").as_str()),
+        "default mTLS readiness probe should verify the headless Service TLS name"
+    );
+    ensure!(
+        !readiness_command
             .iter()
-            .any(|arg| arg == "https://127.0.0.1:9000/health/ready"),
-        "default mTLS readiness probe should check https://127.0.0.1:9000/health/ready"
+            .any(|arg| arg == "--insecure" || arg == "-k"),
+        "default mTLS readiness probe should reject invalid server certificates"
     );
 
     let mut rustfs_tenant = tenant.clone();
