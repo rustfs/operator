@@ -1746,7 +1746,17 @@ impl Tenant {
         let mut readiness_probe = if tls_plan.mtls_enabled {
             match super::helper::mtls_readiness_probe_mode(&self.spec.env) {
                 super::helper::MtlsReadinessProbeMode::Curl => {
-                    mtls_readiness_probe(&tls_plan.mount_path)
+                    let server_name = cluster_dns::service_fqdn(
+                        &self.headless_service_name(),
+                        &self.namespace()?,
+                        cluster_domain,
+                    );
+                    let use_ipv6 = self
+                        .spec
+                        .network
+                        .as_ref()
+                        .is_some_and(|network| network.uses_ipv6());
+                    mtls_readiness_probe(tls_plan, &server_name, use_ipv6)
                 }
                 super::helper::MtlsReadinessProbeMode::Rustfs => mtls_rustfs_readiness_probe(),
                 super::helper::MtlsReadinessProbeMode::Tcp => tcp_probe(),
@@ -4153,9 +4163,19 @@ mod tests {
         );
         assert!(
             command
-                .iter()
-                .any(|arg| arg == "https://127.0.0.1:9000/health/ready")
+                .windows(2)
+                .any(|w| w == ["--cacert", "/var/run/rustfs/tls/ca.crt"])
         );
+        assert!(command.windows(2).any(|w| w
+            == [
+                "--resolve",
+                "test-tenant-hl.default.svc.cluster.local:9000:127.0.0.1"
+            ]));
+        assert_eq!(
+            command.last().map(String::as_str),
+            Some("https://test-tenant-hl.default.svc.cluster.local:9000/health/ready")
+        );
+        assert!(!command.iter().any(|arg| arg == "--insecure" || arg == "-k"));
 
         let needs_update = tenant
             .statefulset_needs_update_with_tls_plan(&base_sts, pool, &mtls_plan)
@@ -4289,6 +4309,62 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn mtls_curl_readiness_uses_ipv6_loopback_and_system_trust_for_custom_domain() {
+        use crate::types::v1alpha1::network::{IpFamily, NetworkConfig};
+
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.spec.network = Some(NetworkConfig {
+            ip_families: vec![IpFamily::IPv6],
+            ..Default::default()
+        });
+        let tls_plan = TlsPlan::rollout(
+            "/tls".to_string(),
+            "sha256:mtls-system-ca".to_string(),
+            "server-tls".to_string(),
+            None,
+            None,
+            Some(SecretKeyReference {
+                name: "client-ca".to_string(),
+                key: "ca.crt".to_string(),
+            }),
+            false,
+            true,
+            false,
+            None,
+        );
+        let statefulset = tenant
+            .new_statefulset_with_tls_plan_and_cluster_domain(
+                &tenant.spec.pools[0],
+                &tls_plan,
+                "cluster.corp",
+            )
+            .unwrap();
+        let pod = statefulset.spec.unwrap().template.spec.unwrap();
+        let command = pod.containers[0]
+            .readiness_probe
+            .as_ref()
+            .and_then(|probe| probe.exec.as_ref())
+            .and_then(|exec| exec.command.as_ref())
+            .unwrap();
+
+        assert!(command.windows(2).any(|w| w
+            == [
+                "--resolve",
+                "test-tenant-hl.default.svc.cluster.corp:9000:[::1]"
+            ]));
+        assert_eq!(
+            command.last().map(String::as_str),
+            Some("https://test-tenant-hl.default.svc.cluster.corp:9000/health/ready")
+        );
+        assert!(!command.iter().any(|arg| arg == "--cacert"));
+        assert!(
+            command
+                .windows(2)
+                .any(|w| w == ["--cert", "/tls/client_cert.pem"])
+        );
     }
 
     #[test]

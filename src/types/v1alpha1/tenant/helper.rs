@@ -35,8 +35,7 @@ pub(crate) fn get_rustfs_mount_path() -> Option<String> {
 
 /// Environment variable that selects the mTLS readiness probe mode (`curl` / `exec`, `rustfs`, or
 /// `tcp` / `tcpSocket`).
-/// Defaults to `curl` (`curl --cert ... --key ... https://127.0.0.1:9000/health/ready`) for
-/// compatibility with released RustFS images.
+/// Defaults to `curl`, which probes the local data listener using the headless Service's TLS name.
 /// Set `rustfs` on the operator process or in `tenant.spec.env` to run the built-in
 /// `rustfs health --ready --insecure --timeout 2` subcommand on RustFS images that include it
 /// (both standard and distroless images without `curl`).

@@ -497,6 +497,7 @@ pub struct TlsServerCertificateMount {
 pub struct TlsPlan {
     pub enabled: bool,
     pub mtls_enabled: bool,
+    server_ca_mounted: bool,
     pub mount_path: String,
     pub internode_scheme: &'static str,
     pub probe_scheme: &'static str,
@@ -512,6 +513,7 @@ impl TlsPlan {
         Self {
             enabled: false,
             mtls_enabled: false,
+            server_ca_mounted: false,
             mount_path: DEFAULT_TLS_MOUNT_PATH.to_string(),
             internode_scheme: "http",
             probe_scheme: "HTTP",
@@ -566,6 +568,8 @@ impl TlsPlan {
         status: Option<crate::types::v1alpha1::status::certificate::TlsCertificateStatus>,
     ) -> Self {
         let mtls_enabled = client_ca.is_some();
+        let server_ca_mounted =
+            explicit_ca.is_some() || server_certificates.iter().any(|cert| cert.ca_key.is_some());
         let mut annotations = BTreeMap::new();
         annotations.insert(TLS_HASH_ANNOTATION.to_string(), hash);
 
@@ -622,6 +626,7 @@ impl TlsPlan {
         Self {
             enabled: true,
             mtls_enabled,
+            server_ca_mounted,
             mount_path: mount_path.clone(),
             internode_scheme: if enable_internode_https || mtls_enabled {
                 "https"
@@ -749,24 +754,43 @@ pub fn tcp_probe() -> corev1::Probe {
     }
 }
 
-pub fn mtls_readiness_probe(mount_path: &str) -> corev1::Probe {
-    let mount_path = mount_path.trim_end_matches('/');
+pub(crate) fn mtls_readiness_probe(
+    tls_plan: &TlsPlan,
+    server_name: &str,
+    use_ipv6: bool,
+) -> corev1::Probe {
+    let mount_path = tls_plan.mount_path.trim_end_matches('/');
+    let loopback = if use_ipv6 { "[::1]" } else { "127.0.0.1" };
+    let mut command = vec![
+        "curl".to_string(),
+        "--disable".to_string(),
+        "--noproxy".to_string(),
+        "*".to_string(),
+        "--fail".to_string(),
+        "--silent".to_string(),
+        "--show-error".to_string(),
+        "--output".to_string(),
+        "/dev/null".to_string(),
+        "--max-time".to_string(),
+        "2".to_string(),
+        "--resolve".to_string(),
+        format!("{server_name}:9000:{loopback}"),
+        "--cert".to_string(),
+        format!("{mount_path}/{RUSTFS_CLIENT_CERT_FILE}"),
+        "--key".to_string(),
+        format!("{mount_path}/{RUSTFS_CLIENT_KEY_FILE}"),
+    ];
+    if tls_plan.server_ca_mounted {
+        command.extend([
+            "--cacert".to_string(),
+            format!("{mount_path}/{RUSTFS_CA_FILE}"),
+        ]);
+    }
+    command.push(format!("https://{server_name}:9000/health/ready"));
+
     corev1::Probe {
         exec: Some(corev1::ExecAction {
-            command: Some(vec![
-                "curl".to_string(),
-                "--fail".to_string(),
-                "--silent".to_string(),
-                "--show-error".to_string(),
-                "--insecure".to_string(),
-                "--max-time".to_string(),
-                "2".to_string(),
-                "--cert".to_string(),
-                format!("{mount_path}/{RUSTFS_CLIENT_CERT_FILE}"),
-                "--key".to_string(),
-                format!("{mount_path}/{RUSTFS_CLIENT_KEY_FILE}"),
-                "https://127.0.0.1:9000/health/ready".to_string(),
-            ]),
+            command: Some(command),
         }),
         ..Default::default()
     }
