@@ -1468,8 +1468,10 @@ Kubernetes API 权限（sidecar 需要 `objectstorage.k8s.io` 相关资源；驱
 
 3. 创建 `driverName` 为 `rustfs.objectstorage.k8s.io`、`authenticationType` 为 `Key`（驱动仅支持这一种
    认证方式）的 `BucketClass` 和 `BucketAccessClass`，将 `endpoint`、`objectStoreUserSecretName`、
-   `objectStoreUserSecretNamespace` 指向某个 Tenant 的 S3 端点及其管理员凭据 Secret。驱动通过 `endpoint`
-   调用 RustFS 管理 API，因此该地址必须能访问管理路径（通常为集群内 Service）。若客户端使用其他 S3 端点
+   `objectStoreUserSecretNamespace` 指向某个 Tenant 的 S3 端点及其管理员凭据 Secret。启用独立管理监听时，在
+   `cosiDriver.managementEndpoints` 中使用 Class 的完整 S3 `endpoint` 作为键，并将条目中的 `endpoint` 设为管理地址。
+   可选的 `caConfigMap` 对象以 `namespace` 和 `name` 指定管理端私有 CA。未配置映射的后端仍通过 Class 地址调用 IAM。
+   若客户端使用其他 S3 端点
    （例如屏蔽管理 API 的公网 HTTPS ingress），可在 `BucketAccessClass` 上设置 `publicEndpoint`，
    它将代替 `endpoint` 写入凭据。然后创建引用它们的
    `BucketClaim` 和 `BucketAccess`，并显式设置 `spec.protocol: S3`——`objectstorage-sidecar`

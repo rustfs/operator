@@ -15,12 +15,13 @@
 //! COSI Identity + Provisioner gRPC adapters (thin; logic lives in grant/bucket).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use kube::Client;
 use tonic::{Request, Response, Status};
 use tracing::error;
 
-use crate::backend::{BackendError, admin_client_from_params};
+use crate::backend::{BackendError, ManagementEndpoint, client_from_params};
 use crate::bucket::{self, BucketError};
 use crate::grant::{self, GrantError};
 use crate::parameters::{BackendParameters, DRIVER_NAME};
@@ -32,14 +33,21 @@ use crate::proto::cosi::v1alpha1::{
     S3SignatureVersion, identity_server::Identity, provisioner_server::Provisioner,
 };
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone)]
 pub struct Driver {
     kube: Client,
+    management_endpoints: Arc<HashMap<String, ManagementEndpoint>>,
 }
 
 impl Driver {
-    pub fn new(kube: Client) -> Self {
-        Self { kube }
+    pub fn new(kube: Client, management_endpoints: HashMap<String, ManagementEndpoint>) -> Self {
+        Self {
+            kube,
+            management_endpoints: Arc::new(management_endpoints),
+        }
     }
 }
 
@@ -118,7 +126,7 @@ impl Provisioner for Driver {
             return Err(Status::invalid_argument("bucket name is required"));
         }
         let params = BackendParameters::from_map(&req.parameters).map_err(map_params)?;
-        let client = admin_client_from_params(&self.kube, &params)
+        let client = client_from_params(&self.kube, &params, None)
             .await
             .map_err(map_backend)?;
 
@@ -146,7 +154,7 @@ impl Provisioner for Driver {
             return Err(Status::invalid_argument("bucket_id is required"));
         }
         let params = BackendParameters::from_map(&req.delete_context).map_err(map_params)?;
-        let client = admin_client_from_params(&self.kube, &params)
+        let client = client_from_params(&self.kube, &params, None)
             .await
             .map_err(map_backend)?;
 
@@ -176,7 +184,8 @@ impl Provisioner for Driver {
         }
 
         let params = BackendParameters::from_map(&req.parameters).map_err(map_params)?;
-        let client = admin_client_from_params(&self.kube, &params)
+        let management = self.management_endpoints.get(&params.endpoint);
+        let client = client_from_params(&self.kube, &params, management)
             .await
             .map_err(map_backend)?;
 
@@ -211,8 +220,15 @@ impl Provisioner for Driver {
             return Err(Status::invalid_argument("account_id is required"));
         }
 
-        let params = BackendParameters::from_map(&req.revoke_access_context).map_err(map_params)?;
-        let client = admin_client_from_params(&self.kube, &params)
+        let params = if req.revoke_access_context.is_empty() {
+            crate::revoke::resolve_backend(&self.kube, &req.bucket_id, &req.account_id)
+                .await
+                .map_err(|status| *status)?
+        } else {
+            BackendParameters::from_map(&req.revoke_access_context).map_err(map_params)?
+        };
+        let management = self.management_endpoints.get(&params.endpoint);
+        let client = client_from_params(&self.kube, &params, management)
             .await
             .map_err(map_backend)?;
 

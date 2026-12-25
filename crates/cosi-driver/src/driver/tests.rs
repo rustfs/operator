@@ -1,0 +1,306 @@
+// Copyright 2025 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::convert::Infallible;
+use std::sync::Mutex;
+
+use axum::Router;
+use http::{HeaderMap, Method, StatusCode, Uri, header};
+use http_body_util::BodyExt;
+use kube::client::Body as KubeBody;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+use super::*;
+
+fn kube_fixture(access_params: &HashMap<String, String>) -> Client {
+    let objects = Arc::new(Mutex::new(HashMap::from([(
+        "/api/v1/namespaces/cosi-system/secrets/backend-credentials".to_string(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "backend-credentials"},
+            "data": {"accesskey": "Zml4dHVyZS1hY2Nlc3M=", "secretkey": "Zml4dHVyZS1zZWNyZXQ="},
+        }),
+    )])));
+    const COSI: &str = "/apis/objectstorage.k8s.io/v1alpha1";
+    objects.lock().unwrap().extend([
+        (format!("{COSI}/bucketaccesses"), json!({
+            "apiVersion": "objectstorage.k8s.io/v1alpha1", "kind": "BucketAccessList",
+            "metadata": {},
+            "items": [{
+                "apiVersion": "objectstorage.k8s.io/v1alpha1", "kind": "BucketAccess",
+                "metadata": {"name": "legacy-access", "namespace": "cosi-system", "uid": "legacy", "deletionTimestamp": "2026-01-01T00:00:00Z"},
+                "spec": {"bucketClaimName": "legacy-claim", "bucketAccessClassName": "legacy-class"},
+                "status": {"accountID": "ba-legacy"},
+            }],
+        })),
+        (format!("{COSI}/namespaces/cosi-system/bucketclaims/legacy-claim"), json!({
+            "apiVersion": "objectstorage.k8s.io/v1alpha1", "kind": "BucketClaim",
+            "metadata": {"name": "legacy-claim", "namespace": "cosi-system"},
+            "status": {"bucketName": "legacy-bucket"},
+        })),
+        (format!("{COSI}/buckets/legacy-bucket"), json!({
+            "apiVersion": "objectstorage.k8s.io/v1alpha1", "kind": "Bucket",
+            "metadata": {"name": "legacy-bucket"},
+            "spec": {"driverName": DRIVER_NAME},
+            "status": {"bucketID": "cosi-bucket"},
+        })),
+        (format!("{COSI}/bucketaccessclasses/legacy-class"), json!({
+            "apiVersion": "objectstorage.k8s.io/v1alpha1", "kind": "BucketAccessClass",
+            "metadata": {"name": "legacy-class"},
+            "driverName": DRIVER_NAME, "parameters": access_params,
+        })),
+    ]);
+    let service = tower::service_fn(move |request: http::Request<KubeBody>| {
+        let objects = objects.clone();
+        async move {
+            let (parts, body) = request.into_parts();
+            let path = parts.uri.path();
+            let value = if matches!(parts.method, Method::POST | Method::PUT) {
+                let mut value: Value =
+                    serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+                value["metadata"]["resourceVersion"] = json!("1");
+                let key = if parts.method == Method::POST {
+                    format!("{path}/{}", value["metadata"]["name"].as_str().unwrap())
+                } else {
+                    path.to_string()
+                };
+                objects.lock().unwrap().insert(key, value.clone());
+                Some(value)
+            } else if parts.method == Method::GET {
+                objects.lock().unwrap().get(path).cloned()
+            } else {
+                assert_eq!(parts.method, Method::DELETE);
+                objects.lock().unwrap().remove(path).map(|_| {
+                    json!({
+                        "apiVersion": "v1", "kind": "Status", "status": "Success",
+                    })
+                })
+            };
+            let (status, response) = value.map_or_else(
+                || (404, json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404})),
+                |value| (200, value),
+            );
+            Ok::<_, Infallible>(
+                http::Response::builder()
+                    .status(status)
+                    .body(KubeBody::from(serde_json::to_vec(&response).unwrap()))
+                    .unwrap(),
+            )
+        }
+    });
+    Client::new(service, "cosi-system")
+}
+
+type Calls = UnboundedReceiver<(Method, String)>;
+
+async fn listener_fixture(management: bool) -> (String, Calls, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let expected_host = host.clone();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let router = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+        let sender = sender.clone();
+        let expected_host = expected_host.clone();
+        async move {
+            assert_eq!(headers[header::HOST], expected_host);
+            let authorization = headers[header::AUTHORIZATION].to_str().unwrap();
+            assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=fixture-access/"));
+            let signed = authorization.split_once("SignedHeaders=").unwrap().1;
+            assert!(
+                signed
+                    .split(',')
+                    .next()
+                    .unwrap()
+                    .split(';')
+                    .any(|name| name == "host")
+            );
+            sender.send((method, uri.path().to_string())).unwrap();
+            if uri.path().ends_with("/user-info")
+                && (!management || uri.query() != Some("accessKey=ba-legacy"))
+            {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            }
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{host}"), receiver, task)
+}
+
+fn assert_calls(receiver: &mut Calls, expected: &[(Method, &str)]) {
+    let mut observed = Vec::new();
+    while let Ok(call) = receiver.try_recv() {
+        observed.push(call);
+    }
+    let observed: Vec<_> = observed
+        .iter()
+        .map(|(method, path)| (method.clone(), path.as_str()))
+        .collect();
+    assert_eq!(observed, expected);
+}
+
+#[tokio::test]
+async fn routes_cosi_operations_after_management_cutover() {
+    let (data, mut data_calls, data_task) = listener_fixture(false).await;
+    let (management, mut management_calls, management_task) = listener_fixture(true).await;
+    let public = "https://s3.example.test";
+    let params = HashMap::from([
+        ("endpoint".to_string(), data.clone()),
+        ("publicEndpoint".to_string(), public.to_string()),
+        (
+            "objectStoreUserSecretName".to_string(),
+            "backend-credentials".to_string(),
+        ),
+        (
+            "objectStoreUserSecretNamespace".to_string(),
+            "cosi-system".to_string(),
+        ),
+    ]);
+    let kube = kube_fixture(&params);
+    let legacy = Driver::new(kube.clone(), HashMap::new());
+    let create = |bucket: &str| {
+        Request::new(DriverCreateBucketRequest {
+            name: bucket.to_string(),
+            parameters: params.clone(),
+        })
+    };
+    let grant = |name: &str| {
+        Request::new(DriverGrantBucketAccessRequest {
+            name: name.to_string(),
+            bucket_id: "cosi-bucket".to_string(),
+            authentication_type: AuthenticationType::Key as i32,
+            parameters: params.clone(),
+        })
+    };
+    legacy
+        .driver_create_bucket(create("cosi-bucket"))
+        .await
+        .unwrap();
+    let original = legacy
+        .driver_grant_bucket_access(grant("ba-legacy"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_calls(
+        &mut data_calls,
+        &[
+            (Method::PUT, "/cosi-bucket"),
+            (Method::GET, "/rustfs/admin/v3/user-info"),
+            (Method::PUT, "/rustfs/admin/v3/add-user"),
+            (Method::PUT, "/rustfs/admin/v3/add-canned-policy"),
+            (Method::PUT, "/rustfs/admin/v3/set-policy"),
+        ],
+    );
+
+    let mapping =
+        serde_json::from_value(json!({(data.as_str()): {"endpoint": management}})).unwrap();
+    let split = Driver::new(kube, mapping);
+    split
+        .driver_create_bucket(create("cosi-new-bucket"))
+        .await
+        .unwrap();
+    let retried = split
+        .driver_grant_bucket_access(grant("ba-legacy"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        retried == original,
+        "retry changed the original credentials"
+    );
+    let created = split
+        .driver_grant_bucket_access(grant("ba-new"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(created.credentials["s3"].secrets["endpoint"], public);
+    let revoke = |bucket_id: &str| {
+        Request::new(DriverRevokeBucketAccessRequest {
+            bucket_id: bucket_id.to_string(),
+            account_id: original.account_id.clone(),
+            revoke_access_context: HashMap::new(),
+        })
+    };
+    let wrong_bucket = split
+        .driver_revoke_bucket_access(revoke("different-bucket"))
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_bucket.code(), tonic::Code::FailedPrecondition);
+    split
+        .driver_revoke_bucket_access(revoke("cosi-bucket"))
+        .await
+        .unwrap();
+    split
+        .driver_revoke_bucket_access(revoke("cosi-bucket"))
+        .await
+        .unwrap();
+    assert!(
+        split
+            .driver_grant_bucket_access(grant("ba-legacy"))
+            .await
+            .is_err()
+    );
+    split
+        .driver_delete_bucket(Request::new(DriverDeleteBucketRequest {
+            bucket_id: "cosi-bucket".to_string(),
+            delete_context: params.clone(),
+        }))
+        .await
+        .unwrap();
+
+    assert_calls(
+        &mut data_calls,
+        &[
+            (Method::PUT, "/cosi-new-bucket"),
+            (Method::DELETE, "/cosi-bucket"),
+        ],
+    );
+    assert_calls(
+        &mut management_calls,
+        &[
+            (Method::GET, "/rustfs/admin/v3/user-info"),
+            (Method::PUT, "/rustfs/admin/v3/add-canned-policy"),
+            (Method::PUT, "/rustfs/admin/v3/set-policy"),
+            (Method::GET, "/rustfs/admin/v3/user-info"),
+            (Method::PUT, "/rustfs/admin/v3/add-user"),
+            (Method::PUT, "/rustfs/admin/v3/add-canned-policy"),
+            (Method::PUT, "/rustfs/admin/v3/set-policy"),
+            (Method::DELETE, "/rustfs/admin/v3/remove-user"),
+            (Method::DELETE, "/rustfs/admin/v3/remove-user"),
+        ],
+    );
+    management_task.abort();
+    assert!(management_task.await.unwrap_err().is_cancelled());
+    let Err(error) = split
+        .driver_grant_bucket_access(grant("ba-management-offline"))
+        .await
+    else {
+        panic!("management outage must fail authorization");
+    };
+    assert_eq!(error.code(), tonic::Code::Internal);
+    split
+        .driver_create_bucket(create("cosi-management-offline"))
+        .await
+        .unwrap();
+    assert_calls(
+        &mut data_calls,
+        &[(Method::PUT, "/cosi-management-offline")],
+    );
+    data_task.abort();
+}

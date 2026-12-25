@@ -17,10 +17,25 @@
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::{Api, Client};
 use rustfs_admin::RustfsAdminClient;
+use serde::Deserialize;
 use snafu::Snafu;
 use tracing::info;
 
 use crate::parameters::BackendParameters;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagementEndpoint {
+    pub endpoint: String,
+    pub ca_config_map: Option<ConfigMapRef>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigMapRef {
+    pub namespace: String,
+    pub name: String,
+}
 
 #[derive(Debug, Snafu)]
 pub enum BackendError {
@@ -28,7 +43,7 @@ pub enum BackendError {
     SecretLookup {
         namespace: String,
         name: String,
-        source: kube::Error,
+        source: Box<kube::Error>,
     },
     #[snafu(display("secret key missing: {key}"))]
     MissingSecretKey { key: &'static str },
@@ -40,7 +55,7 @@ pub enum BackendError {
     ConfigMapLookup {
         namespace: String,
         name: String,
-        source: kube::Error,
+        source: Box<kube::Error>,
     },
     #[snafu(display("configmap key missing: {key}"))]
     MissingCaData { key: &'static str },
@@ -50,7 +65,6 @@ pub enum BackendError {
     },
 }
 
-#[allow(clippy::result_large_err)]
 fn secret_value<'a>(secret: &'a Secret, keys: &[&'static str]) -> Result<&'a str, BackendError> {
     let data = secret
         .data
@@ -69,9 +83,28 @@ fn secret_value<'a>(secret: &'a Secret, keys: &[&'static str]) -> Result<&'a str
     Err(BackendError::MissingSecretKey { key: keys[0] })
 }
 
-pub async fn admin_client_from_params(
+async fn load_ca(kube: &Client, namespace: &str, name: &str) -> Result<String, BackendError> {
+    let cms: Api<ConfigMap> = Api::namespaced(kube.clone(), namespace);
+    cms.get(name)
+        .await
+        .map_err(|source| BackendError::ConfigMapLookup {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            source: Box::new(source),
+        })?
+        .data
+        .and_then(|mut data| {
+            data.remove("ca.crt")
+                .or_else(|| data.remove("tls.crt"))
+                .or_else(|| data.remove("ca-bundle.crt"))
+        })
+        .ok_or(BackendError::MissingCaData { key: "ca.crt" })
+}
+
+pub async fn client_from_params(
     kube: &Client,
     params: &BackendParameters,
+    management: Option<&ManagementEndpoint>,
 ) -> Result<RustfsAdminClient, BackendError> {
     let secrets: Api<Secret> =
         Api::namespaced(kube.clone(), &params.object_store_user_secret_namespace);
@@ -81,7 +114,7 @@ pub async fn admin_client_from_params(
         .map_err(|source| BackendError::SecretLookup {
             namespace: params.object_store_user_secret_namespace.clone(),
             name: params.object_store_user_secret_name.clone(),
-            source,
+            source: Box::new(source),
         })?;
 
     let access_key = secret_value(
@@ -119,42 +152,35 @@ pub async fn admin_client_from_params(
         "building RustFS admin client"
     );
 
-    if let (Some(cm_name), Some(cm_ns)) = (
-        params.tls_ca_configmap_name.as_ref(),
-        params
-            .tls_ca_configmap_namespace
-            .as_ref()
-            .or(Some(&params.object_store_user_secret_namespace)),
-    ) {
-        let cms: Api<ConfigMap> = Api::namespaced(kube.clone(), cm_ns);
-        let cm = cms
-            .get(cm_name)
-            .await
-            .map_err(|source| BackendError::ConfigMapLookup {
-                namespace: cm_ns.clone(),
-                name: cm_name.clone(),
-                source,
-            })?;
-        let ca = cm
-            .data
-            .as_ref()
-            .and_then(|d| {
-                d.get("ca.crt")
-                    .or_else(|| d.get("tls.crt"))
-                    .or_else(|| d.get("ca-bundle.crt"))
-            })
-            .ok_or(BackendError::MissingCaData { key: "ca.crt" })?;
-        return Ok(RustfsAdminClient::new_with_base_url_and_ca_pem(
-            params.endpoint.clone(),
+    let data_ca = match params.tls_ca_configmap_name.as_deref() {
+        Some(name) => {
+            let namespace = params
+                .tls_ca_configmap_namespace
+                .as_deref()
+                .unwrap_or(&params.object_store_user_secret_namespace);
+            Some(load_ca(kube, namespace, name).await?)
+        }
+        None => None,
+    };
+    let client = match data_ca.as_deref() {
+        Some(ca) => RustfsAdminClient::new_with_base_url_and_ca_pem(
+            &params.endpoint,
             access_key,
             secret_key,
             ca.as_bytes(),
-        )?);
-    }
-
-    Ok(RustfsAdminClient::new_with_base_url(
-        params.endpoint.clone(),
-        access_key,
-        secret_key,
-    ))
+        )?,
+        None => RustfsAdminClient::new_with_base_url(&params.endpoint, access_key, secret_key),
+    };
+    let Some(management) = management else {
+        return Ok(client);
+    };
+    let management_ca = match &management.ca_config_map {
+        Some(reference) => Some(load_ca(kube, &reference.namespace, &reference.name).await?),
+        None => None,
+    };
+    Ok(client.with_management_endpoint(
+        &management.endpoint,
+        management_ca.as_deref().map(str::as_bytes),
+        None,
+    )?)
 }

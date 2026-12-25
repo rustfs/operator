@@ -234,7 +234,7 @@ impl OwnershipStore {
         self.get_object(&grant_record_name(grant_name)).await
     }
 
-    async fn get_account_claim(
+    pub(crate) async fn get_account_claim(
         &self,
         backend_id: &str,
         account_id: &str,
