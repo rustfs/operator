@@ -173,6 +173,15 @@ can be layered over its Gateway example. Merge any other required env entries:
 Helm replaces the entire `env` list. For plain YAML, edit `spec.env` and route
 hostnames directly; no Operator feature switch is required.
 
+## Move clients to the dedicated management Service
+
+Use this sequence when an existing route or shared Service still carries management traffic. Keep the data Service and headless Service in place throughout the change.
+
+1. Prepare `<tenant>-console:9001`, a private management Ingress or Gateway listener, and certificates for the names used by callers. With backend TLS and `spec.adminApiEndpoint: management`, include the management Service DNS name in the Tenant certificate.
+2. Apply and verify an ingress NetworkPolicy for the Tenant Pods. Allow TCP 9001 from the selected management proxy, Operator Pods, approved operations workloads, and registered peer site sources. Use both namespace and Pod selectors for a source that shares a namespace with other workloads. Limit who can create or relabel Pods in those source namespaces. Preserve TCP 9000 for data, node RPC and probes, and preserve DNS for workloads with egress policies.
+3. Review every ingress policy that selects the Tenant Pods. Policies combine their allowed traffic, so remove overlapping broad permissions before relying on the new policy. Confirm the cluster CNI enforces the rules with signed requests from approved and ordinary Pods, including direct Service and Pod-address probes. Restrict `hostNetwork` with workload admission and reserve `pods/portforward` for authorized operators through RBAC.
+4. Point clients and peer sites at the management address and set `spec.adminApiEndpoint: management` to switch the Operator. Verify signed Admin on the management route and signed S3 and probes on the data route. Observe the old management route or Service port through a window that covers the slowest scheduled caller, including requests on persistent connections. Once that traffic has stopped, remove the old management route or port and repeat the two probes. Keep the compatibility route private if a rollback needs it.
+
 ## TLS termination and backend encryption
 
 Public HTTPS and backend TLS are separate connections. The default examples
