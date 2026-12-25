@@ -377,6 +377,14 @@ cosiDriver:
   # Log level for the driver (trace, debug, info, warn, error)
   logLevel: info
 
+  # Privileged driver configuration for split listeners, keyed by the exact COSI
+  # class endpoint (S3 URL). The management CA must be readable by the driver.
+  # managementEndpoints:
+  #   "https://tenant-s3.example.com":
+  #     endpoint: "https://tenant-management.example.com"
+  #     caConfigMap: { namespace: rustfs-system, name: tenant-management-ca }
+  managementEndpoints: {}
+
   image:
     # The COSI driver binary ships in the same image as operator.
     repository: docker.io/rustfs/operator

@@ -21,6 +21,7 @@ mod driver;
 mod grant;
 mod ownership;
 mod parameters;
+mod revoke;
 
 pub mod proto {
     pub mod cosi {
@@ -64,6 +65,16 @@ async fn main() {
         .with_target(true)
         .try_init();
 
+    let management_endpoints = match std::env::var_os("COSI_MANAGEMENT_ENDPOINTS")
+        .map(|value| serde_json::from_slice(value.as_encoded_bytes()))
+        .transpose()
+    {
+        Ok(endpoints) => endpoints.unwrap_or_default(),
+        Err(err) => {
+            error!(error = %err, "invalid COSI_MANAGEMENT_ENDPOINTS");
+            std::process::exit(2);
+        }
+    };
     let endpoint = std::env::var("COSI_ENDPOINT")
         .unwrap_or_else(|_| "unix:///var/lib/cosi/cosi.sock".to_string());
     let sock_path = match parse_unix_endpoint(&endpoint) {
@@ -95,7 +106,7 @@ async fn main() {
         }
     };
     let incoming = UnixListenerStream::new(listener);
-    let driver = Driver::new(kube);
+    let driver = Driver::new(kube, management_endpoints);
 
     info!(
         driver = DRIVER_NAME,

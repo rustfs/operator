@@ -51,6 +51,10 @@ spec:
               value: {{ .Values.cosiDriver.logLevel | default "info" }}
             - name: COSI_ENDPOINT
               value: "unix:///var/lib/cosi/cosi.sock"
+            {{- with .Values.cosiDriver.managementEndpoints }}
+            - name: COSI_MANAGEMENT_ENDPOINTS
+              value: {{ toJson . | quote }}
+            {{- end }}
           volumeMounts:
             - name: socket
               mountPath: /var/lib/cosi

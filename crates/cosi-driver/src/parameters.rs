@@ -23,7 +23,8 @@ pub const DRIVER_NAME: &str = "rustfs.objectstorage.k8s.io";
 
 #[derive(Debug, Clone)]
 pub struct BackendParameters {
-    /// RustFS endpoint the driver uses for admin API calls.
+    /// RustFS S3 endpoint and stable backend identity. Also used for admin API calls
+    /// on existing deployments without a configured management origin.
     pub endpoint: String,
     /// Optional S3 endpoint handed to clients in BucketAccess credentials.
     /// Defaults to `endpoint` when unset.
@@ -250,7 +251,7 @@ mod tests {
         let set = BackendParameters::from_map(&map).unwrap();
         assert_eq!(set.endpoint, "http://rustfs");
         assert_eq!(set.client_endpoint(), "https://s3.example.com");
-        // Ownership records stay keyed on the admin endpoint.
+        // Ownership records stay keyed on the data endpoint.
         assert_eq!(backend_id(&set), backend_id(&unset));
 
         map.insert("publicEndpoint".into(), "  ".into());
