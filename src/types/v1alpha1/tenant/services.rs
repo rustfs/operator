@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::Tenant;
+use crate::cluster_dns;
 use crate::types::v1alpha1::tls::TlsPlan;
 use k8s_openapi::api::core::v1 as corev1;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1 as metav1;
@@ -20,10 +21,6 @@ use k8s_openapi::apimachinery::pkg::util::intstr;
 
 fn io_service_name(tenant: &Tenant) -> String {
     format!("{}-io", tenant.name())
-}
-
-fn console_service_name(tenant: &Tenant) -> String {
-    format!("{}-console", tenant.name())
 }
 
 fn tenant_service_network(tenant: &Tenant) -> (Option<String>, Option<Vec<String>>) {
@@ -40,6 +37,14 @@ fn tenant_service_network(tenant: &Tenant) -> (Option<String>, Option<Vec<String
 }
 
 impl Tenant {
+    pub(crate) fn management_service_name(&self) -> String {
+        format!("{}-console", self.name())
+    }
+
+    pub(crate) fn management_service_fqdn(&self, namespace: &str, cluster_domain: &str) -> String {
+        cluster_dns::service_fqdn(&self.management_service_name(), namespace, cluster_domain)
+    }
+
     /// a new io Service for tenant
     pub fn new_io_service(&self) -> corev1::Service {
         self.new_io_service_with_tls_plan(&TlsPlan::disabled())
@@ -78,7 +83,7 @@ impl Tenant {
     pub fn new_console_service(&self) -> corev1::Service {
         corev1::Service {
             metadata: metav1::ObjectMeta {
-                name: Some(console_service_name(self)),
+                name: Some(self.management_service_name()),
                 namespace: self.namespace().ok(),
                 owner_references: Some(vec![self.new_owner_ref()]),
                 labels: Some(self.common_labels()),

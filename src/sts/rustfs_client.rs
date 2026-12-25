@@ -122,11 +122,23 @@ impl RustfsAdminClient {
             .name
             .unwrap_or_else(|| format!("{}-io", tenant.name()));
 
-        Ok(Self::new_with_base_url(
+        let client = Self::new_with_base_url(
             format!("http://{service_name}.{namespace}.svc:9000"),
             credentials.access_key,
             credentials.secret_key,
-        ))
+        );
+        if tenant.spec.uses_management_endpoint() {
+            let service = tenant.management_service_name();
+            return client
+                .0
+                .with_management_endpoint(
+                    format!("http://{service}.{namespace}.svc:9001"),
+                    None,
+                    None,
+                )
+                .map(Self);
+        }
+        Ok(client)
     }
 
     pub async fn from_tls_tenant_for_sts(
@@ -147,7 +159,10 @@ impl RustfsAdminClient {
         let base_url = format!("https://{service_fqdn}:9000");
         let ca_pem = Self::load_tenant_tls_ca(kube_client, tenant).await?;
         let client_identity = Self::load_tenant_tls_client_identity(kube_client, tenant).await?;
-        match (ca_pem.as_deref(), client_identity.as_ref()) {
+        let identity = client_identity
+            .as_ref()
+            .map(|(cert, key)| (cert.as_slice(), key.as_slice()));
+        let client = match (ca_pem.as_deref(), identity) {
             (None, None) => Ok(Self::new_with_base_url(
                 base_url,
                 credentials.access_key,
@@ -158,10 +173,21 @@ impl RustfsAdminClient {
                 credentials.access_key,
                 credentials.secret_key,
                 ca_pem,
-                client_identity
-                    .map(|(cert_pem, key_pem)| (cert_pem.as_slice(), key_pem.as_slice())),
+                client_identity,
             ),
+        }?;
+        if tenant.spec.uses_management_endpoint() {
+            let service_fqdn = tenant.management_service_fqdn(&namespace, cluster_domain);
+            return client
+                .0
+                .with_management_endpoint(
+                    format!("https://{service_fqdn}:9001"),
+                    ca_pem.as_deref(),
+                    identity,
+                )
+                .map(Self);
         }
+        Ok(client)
     }
 
     pub async fn load_tenant_tls_client_identity(
@@ -325,6 +351,135 @@ mod tests {
     use std::collections::BTreeMap;
     use std::convert::Infallible;
     use tower::service_fn;
+
+    #[tokio::test]
+    async fn separate_management_listener_never_sends_admin_requests_to_s3() {
+        let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let management = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_host = data.local_addr().unwrap().to_string();
+        let management_host = management.local_addr().unwrap().to_string();
+        let redirect = format!("http://{data_host}/rustfs/admin/v3/info");
+        let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (management_tx, mut management_rx) = tokio::sync::mpsc::unbounded_channel();
+        let data = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move |method: Method, uri: http::Uri, headers: http::HeaderMap| {
+                let data_tx = data_tx.clone();
+                async move {
+                    data_tx.send((method.clone(), uri.to_string(), headers)).unwrap();
+                    if method == Method::POST && uri.path() == "/" {
+                        "<Credentials><AccessKeyId>fixture</AccessKeyId><SecretAccessKey>fixture</SecretAccessKey><SessionToken>fixture</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration></Credentials>"
+                    } else {
+                        ""
+                    }
+                }
+            });
+            axum::serve(data, app).await.unwrap();
+        });
+        let management = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(
+                move |method: Method, uri: http::Uri, headers: http::HeaderMap| {
+                    let management_tx = management_tx.clone();
+                    let redirect = redirect.clone();
+                    async move {
+                        management_tx
+                            .send((method, uri.to_string(), headers))
+                            .unwrap();
+                        match uri.path() {
+                            "/rustfs/admin/v3/pools/list" => "[]".into_response(),
+                            "/rustfs/admin/v3/user-info" => {
+                                r#"{"policyName":"viewer"}"#.into_response()
+                            }
+                            "/rustfs/admin/v3/info" => (
+                                StatusCode::TEMPORARY_REDIRECT,
+                                [(http::header::LOCATION, redirect)],
+                                "",
+                            )
+                                .into_response(),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                },
+            );
+            axum::serve(management, app).await.unwrap();
+        });
+
+        use axum::response::IntoResponse;
+        let build_client = || {
+            rustfs_admin::RustfsAdminClient::new_with_base_url(
+                format!("http://{data_host}"),
+                "fixture-access",
+                "fixture-secret",
+            )
+            .with_management_endpoint(format!("http://{management_host}"), None, None)
+            .unwrap()
+        };
+        let client = build_client();
+
+        assert!(client.bucket_exists("photos").await.unwrap());
+        assert_eq!(
+            client.assume_role(None, 900).await.unwrap().access_key_id,
+            "fixture"
+        );
+        assert!(client.list_pools().await.unwrap().is_empty());
+        assert_eq!(
+            client
+                .get_user_info("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .policy_names,
+            ["viewer"]
+        );
+        assert!(matches!(
+            client.server_info().await,
+            Err(RustfsClientError::UnexpectedStatus {
+                status: StatusCode::TEMPORARY_REDIRECT,
+                ..
+            })
+        ));
+
+        for (receiver, host, expected) in [
+            (&mut data_rx, data_host.as_str(), &["/photos", "/"][..]),
+            (
+                &mut management_rx,
+                management_host.as_str(),
+                &[
+                    "/rustfs/admin/v3/pools/list",
+                    "/rustfs/admin/v3/user-info?accessKey=alice",
+                    "/rustfs/admin/v3/info",
+                ][..],
+            ),
+        ] {
+            for path in expected {
+                let (_, uri, headers) = receiver.try_recv().unwrap();
+                assert_eq!(&uri, path);
+                assert_eq!(headers[http::header::HOST], host);
+                let signed_headers = headers[http::header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .split("SignedHeaders=")
+                    .nth(1)
+                    .unwrap()
+                    .split(',')
+                    .next()
+                    .unwrap();
+                assert!(signed_headers.split(';').any(|header| header == "host"));
+            }
+            assert!(receiver.try_recv().is_err());
+        }
+        management.abort();
+        assert!(management.await.unwrap_err().is_cancelled());
+        let client = build_client();
+        assert!(matches!(
+            client.list_pools().await,
+            Err(RustfsClientError::RequestFailed)
+        ));
+        assert!(client.bucket_exists("photos").await.unwrap());
+        let (method, uri, _) = data_rx.try_recv().unwrap();
+        assert_eq!((method, uri.as_str()), (Method::HEAD, "/photos"));
+        assert!(data_rx.try_recv().is_err());
+        data.abort();
+    }
 
     #[tokio::test]
     async fn load_tenant_tls_client_identity_reads_server_secret_when_client_ca_is_set() {

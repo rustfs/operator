@@ -35,6 +35,10 @@
             "pools"
           ],
           "properties": {
+            "adminApiEndpoint": {
+              "type": ["string", "null"],
+              "enum": ["s3", "management", null]
+            },
             "pools": {
               "type": "array",
               "minItems": 1,

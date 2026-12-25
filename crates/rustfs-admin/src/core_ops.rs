@@ -14,10 +14,16 @@
 
 //! Core duties: shared request building, signing and host resolution helpers used by all ops.
 use chrono::Utc;
+use reqwest::Response;
 use url::Url;
 
 use super::helpers::{derive_signing_key, hmac_sha256_hex, sha256_hex};
 use super::{ADMIN_SIGNING_SERVICE, RustfsAdminClient, RustfsClientError, SignedRequest};
+
+struct SigningTarget<'a> {
+    host: &'a str,
+    service: &'a str,
+}
 
 impl RustfsAdminClient {
     pub(super) async fn send_admin_request(
@@ -28,27 +34,59 @@ impl RustfsAdminClient {
         body: &str,
         content_type: Option<&str>,
     ) -> Result<String, RustfsClientError> {
-        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
+        let response = self
+            .send_admin_response(method, path, query, body, content_type)
+            .await?;
+        if !response.status().is_success() {
+            return Err(RustfsClientError::unexpected_response(response).await);
+        }
+
+        response
+            .text()
+            .await
+            .map_err(|_| RustfsClientError::RequestFailed)
+    }
+
+    pub(super) async fn send_admin_response(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &str,
+        content_type: Option<&str>,
+    ) -> Result<Response, RustfsClientError> {
+        let (base_url, http_client) = self
+            .management
+            .as_ref()
+            .map_or((self.base_url.as_str(), &self.http_client), |endpoint| {
+                (endpoint.origin.as_str(), &endpoint.http_client)
+            });
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
         let url = if query.is_empty() {
             url
         } else {
             format!("{url}?{query}")
         };
 
-        let signed = self.sign_request(
+        let host = Self::host_for_url(base_url)?;
+        let extra_headers = content_type.map(|value| ("content-type", value));
+        let signed = self.sign_for_target(
             method,
             path,
             query,
             body,
-            content_type,
-            ADMIN_SIGNING_SERVICE,
+            SigningTarget {
+                host: &host,
+                service: ADMIN_SIGNING_SERVICE,
+            },
+            extra_headers.as_slice(),
         )?;
-        let host = self.host()?;
 
         let builder = match method {
-            "GET" => self.http_client.get(url),
-            "POST" => self.http_client.post(url),
-            "PUT" => self.http_client.put(url),
+            "GET" => http_client.get(url),
+            "POST" => http_client.post(url),
+            "PUT" => http_client.put(url),
+            "DELETE" => http_client.delete(url),
             _ => return Err(RustfsClientError::RequestBuildFailed),
         }
         .header("x-amz-date", &signed.amz_date)
@@ -67,17 +105,8 @@ impl RustfsAdminClient {
             builder.body(body.to_string())
         };
 
-        let response = builder
+        builder
             .send()
-            .await
-            .map_err(|_| RustfsClientError::RequestFailed)?;
-
-        if !response.status().is_success() {
-            return Err(RustfsClientError::unexpected_response(response).await);
-        }
-
-        response
-            .text()
             .await
             .map_err(|_| RustfsClientError::RequestFailed)
     }
@@ -113,14 +142,36 @@ impl RustfsAdminClient {
         service: &str,
         extra_headers: &[(&str, &str)],
     ) -> Result<SignedRequest, RustfsClientError> {
+        let host = self.host()?;
+        self.sign_for_target(
+            method,
+            path,
+            canonical_query,
+            payload,
+            SigningTarget {
+                host: &host,
+                service,
+            },
+            extra_headers,
+        )
+    }
+
+    fn sign_for_target(
+        &self,
+        method: &str,
+        path: &str,
+        canonical_query: &str,
+        payload: &str,
+        SigningTarget { host, service }: SigningTarget<'_>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<SignedRequest, RustfsClientError> {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
         let payload_hash = sha256_hex(payload.as_bytes());
 
-        let host = self.host()?;
         let mut signed_headers = vec![
-            ("host", host.as_str()),
+            ("host", host),
             ("x-amz-content-sha256", payload_hash.as_str()),
             ("x-amz-date", amz_date.as_str()),
         ];
@@ -165,8 +216,11 @@ impl RustfsAdminClient {
     }
 
     pub(super) fn host(&self) -> Result<String, RustfsClientError> {
-        let parsed =
-            Url::parse(&self.base_url).map_err(|_| RustfsClientError::RequestBuildFailed)?;
+        Self::host_for_url(&self.base_url)
+    }
+
+    fn host_for_url(url: &str) -> Result<String, RustfsClientError> {
+        let parsed = Url::parse(url).map_err(|_| RustfsClientError::RequestBuildFailed)?;
         let mut host = parsed
             .host_str()
             .map(str::to_string)

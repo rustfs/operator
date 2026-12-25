@@ -27,6 +27,7 @@ use crate::types::{self, error::NoNamespaceSnafu};
 use k8s_openapi::api::core::v1 as corev1;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1 as metav1;
 use kube::{CustomResource, KubeSchema, Resource, ResourceExt};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,6 +144,13 @@ impl ReadinessProbeConfig {
     }
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Eq, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AdminApiEndpoint {
+    S3,
+    Management,
+}
+
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, KubeSchema, Default)]
 #[kube(
     group = "rustfs.com",
@@ -177,6 +185,11 @@ pub struct TenantSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub image: Option<String>,
+
+    /// Endpoint used by the Operator for Tenant Admin API requests. Unset uses the S3 endpoint for
+    /// compatibility. Select management after the tenant image supports a separate Admin listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_api_endpoint: Option<AdminApiEndpoint>,
 
     #[serde(
         default = "helper::get_rustfs_mount_path",
@@ -391,6 +404,10 @@ pub struct TenantSpec {
 }
 
 impl TenantSpec {
+    pub(crate) fn uses_management_endpoint(&self) -> bool {
+        self.admin_api_endpoint == Some(AdminApiEndpoint::Management)
+    }
+
     /// Returns Secret names whose lifecycle requires Tenant reconciliation.
     pub(crate) fn referenced_secret_names(&self) -> BTreeSet<String> {
         let mut names = BTreeSet::new();

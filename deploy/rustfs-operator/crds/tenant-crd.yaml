@@ -1214,6 +1214,16 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              adminApiEndpoint:
+                description: |-
+                  Endpoint used by the Operator for Tenant Admin API requests. Unset uses the S3 endpoint for
+                  compatibility. Select management after the tenant image supports a separate Admin listener.
+                enum:
+                - s3
+                - management
+                - null
+                nullable: true
+                type: string
               buckets:
                 description: Buckets that should exist in the RustFS tenant.
                 items:
