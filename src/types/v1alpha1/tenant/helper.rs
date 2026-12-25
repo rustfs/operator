@@ -33,9 +33,9 @@ pub(crate) fn get_rustfs_mount_path() -> Option<String> {
     Some("/data".to_owned())
 }
 
-/// Environment variable that selects the mTLS readiness probe mode (`curl` / `exec`, `rustfs`, or
-/// `tcp` / `tcpSocket`).
+/// Selects the mTLS readiness probe mode (`curl`, `rustfs-strict`, `rustfs`, or `tcp`).
 /// Defaults to `curl`, which probes the local data listener using the headless Service's TLS name.
+/// Set `rustfs-strict` for images whose built-in `rustfs health` supports `--server-name`.
 /// Set `rustfs` on the operator process or in `tenant.spec.env` to run the built-in
 /// `rustfs health --ready --insecure --timeout 2` subcommand on RustFS images that include it
 /// (both standard and distroless images without `curl`).
@@ -50,6 +50,7 @@ pub(crate) enum MtlsReadinessProbeMode {
     #[default]
     Curl,
     Rustfs,
+    RustfsStrict,
     Tcp,
 }
 
@@ -58,6 +59,8 @@ impl MtlsReadinessProbeMode {
         let trimmed = value.trim();
         if trimmed.eq_ignore_ascii_case("rustfs") {
             Some(Self::Rustfs)
+        } else if trimmed.eq_ignore_ascii_case("rustfs-strict") {
+            Some(Self::RustfsStrict)
         } else if trimmed.eq_ignore_ascii_case("curl") || trimmed.eq_ignore_ascii_case("exec") {
             Some(Self::Curl)
         } else if trimmed.eq_ignore_ascii_case("tcp") || trimmed.eq_ignore_ascii_case("tcpsocket") {
@@ -84,7 +87,7 @@ fn parse_tenant_env_mode(
         if raw_value.trim().is_empty() {
             tracing::warn!(
                 env = env_name,
-                "Ignoring empty tenant env mTLS readiness probe override; expected one of: curl, exec, rustfs, tcp, tcpSocket"
+                "Ignoring empty tenant env mTLS readiness probe override; expected one of: curl, exec, rustfs-strict, rustfs, tcp, tcpSocket"
             );
             continue;
         }
@@ -94,7 +97,7 @@ fn parse_tenant_env_mode(
         tracing::warn!(
             env = env_name,
             value = raw_value,
-            "Ignoring unrecognized tenant env mTLS readiness probe override; expected one of: curl, exec, rustfs, tcp, tcpSocket"
+            "Ignoring unrecognized tenant env mTLS readiness probe override; expected one of: curl, exec, rustfs-strict, rustfs, tcp, tcpSocket"
         );
     }
     None
@@ -111,7 +114,7 @@ where
     if raw_value.trim().is_empty() {
         tracing::warn!(
             env = env_name,
-            "Ignoring empty operator env mTLS readiness probe setting; expected one of: curl, exec, rustfs, tcp, tcpSocket"
+            "Ignoring empty operator env mTLS readiness probe setting; expected one of: curl, exec, rustfs-strict, rustfs, tcp, tcpSocket"
         );
         return None;
     }
@@ -121,7 +124,7 @@ where
     tracing::warn!(
         env = env_name,
         value = raw_value,
-        "Ignoring unrecognized operator env mTLS readiness probe setting; expected one of: curl, exec, rustfs, tcp, tcpSocket"
+        "Ignoring unrecognized operator env mTLS readiness probe setting; expected one of: curl, exec, rustfs-strict, rustfs, tcp, tcpSocket"
     );
     None
 }
@@ -205,6 +208,10 @@ mod tests {
             Some(MtlsReadinessProbeMode::Rustfs)
         );
         assert_eq!(
+            MtlsReadinessProbeMode::parse("  RustFS-Strict "),
+            Some(MtlsReadinessProbeMode::RustfsStrict)
+        );
+        assert_eq!(
             MtlsReadinessProbeMode::parse("tcp"),
             Some(MtlsReadinessProbeMode::Tcp)
         );
@@ -240,6 +247,7 @@ mod tests {
             ("curl", MtlsReadinessProbeMode::Curl),
             ("exec", MtlsReadinessProbeMode::Curl),
             ("rustfs", MtlsReadinessProbeMode::Rustfs),
+            ("rustfs-strict", MtlsReadinessProbeMode::RustfsStrict),
             ("tcp", MtlsReadinessProbeMode::Tcp),
             ("tcpSocket", MtlsReadinessProbeMode::Tcp),
         ] {

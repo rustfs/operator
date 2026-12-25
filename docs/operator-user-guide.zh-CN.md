@@ -820,6 +820,7 @@ spec:
 - 默认证书的 `tls.crt` 和 `tls.key` 会同时投影到 `mountPath` 下的 `rustfs_cert.pem`/`rustfs_key.pem` 以及 `client_cert.pem`/`client_key.pem`；`clientCaSecretRef` 会投影为 `client_ca.crt`，且 Operator 在调用管理接口与 STS 时也会使用该默认证书作为客户端身份。
 - 当 `manageCertificate: true` 且未指定 `certManager.usages` 时，默认 `Certificate` 会自动请求 `usages: ["server auth", "client auth"]`，并在标记 TLS Ready 前校验签发的默认证书具备客户端认证用途且由 `clientCaSecretRef` 信任。
 - 默认的就绪探针（`TENANT_MTLS_READINESS_PROBE=curl` 或 `exec`）通过回环地址检查 Pod 数据端的 `/health/ready`，使用挂载的服务端 CA 或镜像的系统根证书验证 `<tenant>-hl.<namespace>.svc.<clusterDomain>`。升级前确认签发机构、证书 SAN 和信任根支持该域名。存活和启动探针仍使用 `9000` 端口的 `tcpSocket`。
+- 镜像中的 `rustfs health` 支持 `--server-name` 时，可设置 `TENANT_MTLS_READINESS_PROBE=rustfs-strict`。该探针无需 curl，通过 Pod 回环地址连接，并验证与默认探针相同的 Headless Service 域名。
 - 对于内置 `rustfs health` 的镜像，包括没有 `curl` 的 distroless 镜像，设置 `TENANT_MTLS_READINESS_PROBE=rustfs` 会执行 `rustfs health --ready --insecure --timeout 2`。此模式提供客户端证书并跳过服务端证书校验。
 - 对于没有上述两个命令的旧镜像，可设置 `TENANT_MTLS_READINESS_PROBE=tcp`（或 `tcpSocket`）检查 `9000` 端口是否接受连接。TCP 探针可能在 TLS 或读仲裁就绪前就将 Pod 标为 Ready。详见 [rustfs/rustfs#9256](https://github.com/rustfs/rustfs/issues/9256) 和 [rustfs/rustfs#10579](https://github.com/rustfs/rustfs/issues/10579)。
 - 由于 `rustls` 要求客户端信任根包含 `basicConstraints: CA:TRUE`，请使用基于 CA 证书（`isCA: true`）的 `cert-manager` CA `Issuer`，而不是直接使用签发叶子证书的 `selfSigned` `Issuer`。

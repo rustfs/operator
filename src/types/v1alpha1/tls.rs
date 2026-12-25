@@ -797,16 +797,29 @@ pub(crate) fn mtls_readiness_probe(
 }
 
 pub fn mtls_rustfs_readiness_probe() -> corev1::Probe {
+    rustfs_readiness_probe(None)
+}
+
+pub(crate) fn mtls_strict_rustfs_readiness_probe(server_name: &str) -> corev1::Probe {
+    rustfs_readiness_probe(Some(server_name))
+}
+
+fn rustfs_readiness_probe(server_name: Option<&str>) -> corev1::Probe {
+    let mut command = vec![
+        "rustfs".to_string(),
+        "health".to_string(),
+        "--ready".to_string(),
+    ];
+    if let Some(server_name) = server_name {
+        command.extend(["--server-name".to_string(), server_name.to_string()]);
+    } else {
+        command.push("--insecure".to_string());
+    }
+    command.extend(["--timeout".to_string(), "2".to_string()]);
+
     corev1::Probe {
         exec: Some(corev1::ExecAction {
-            command: Some(vec![
-                "rustfs".to_string(),
-                "health".to_string(),
-                "--ready".to_string(),
-                "--insecure".to_string(),
-                "--timeout".to_string(),
-                "2".to_string(),
-            ]),
+            command: Some(command),
         }),
         ..Default::default()
     }

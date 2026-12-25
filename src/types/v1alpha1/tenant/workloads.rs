@@ -28,7 +28,7 @@ use crate::types::v1alpha1::security_context::{
 };
 use crate::types::v1alpha1::tls::{
     TLS_HASH_ANNOTATION, TLS_SERVER_VOLUME_NAME, TlsPlan, http_probe, mtls_readiness_probe,
-    mtls_rustfs_readiness_probe, tcp_probe,
+    mtls_rustfs_readiness_probe, mtls_strict_rustfs_readiness_probe, tcp_probe,
 };
 use k8s_openapi::DeepMerge;
 use k8s_openapi::api::apps::v1;
@@ -1744,21 +1744,28 @@ impl Tenant {
         } = security;
 
         let mut readiness_probe = if tls_plan.mtls_enabled {
+            let server_name = || {
+                self.namespace().map(|namespace| {
+                    cluster_dns::service_fqdn(
+                        &self.headless_service_name(),
+                        &namespace,
+                        cluster_domain,
+                    )
+                })
+            };
             match super::helper::mtls_readiness_probe_mode(&self.spec.env) {
                 super::helper::MtlsReadinessProbeMode::Curl => {
-                    let server_name = cluster_dns::service_fqdn(
-                        &self.headless_service_name(),
-                        &self.namespace()?,
-                        cluster_domain,
-                    );
                     let use_ipv6 = self
                         .spec
                         .network
                         .as_ref()
                         .is_some_and(|network| network.uses_ipv6());
-                    mtls_readiness_probe(tls_plan, &server_name, use_ipv6)
+                    mtls_readiness_probe(tls_plan, &server_name()?, use_ipv6)
                 }
                 super::helper::MtlsReadinessProbeMode::Rustfs => mtls_rustfs_readiness_probe(),
+                super::helper::MtlsReadinessProbeMode::RustfsStrict => {
+                    mtls_strict_rustfs_readiness_probe(&server_name()?)
+                }
                 super::helper::MtlsReadinessProbeMode::Tcp => tcp_probe(),
             }
         } else {
@@ -4308,6 +4315,66 @@ mod tests {
                     .and_then(|probe| probe.exec.as_ref())
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn mtls_strict_rustfs_readiness_uses_the_headless_name_and_local_listen_address() {
+        use crate::types::v1alpha1::network::{IpFamily, NetworkConfig};
+        use crate::types::v1alpha1::tenant::helper::TENANT_MTLS_READINESS_PROBE_ENV;
+
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.spec.env.push(corev1::EnvVar {
+            name: TENANT_MTLS_READINESS_PROBE_ENV.to_string(),
+            value: Some("rustfs-strict".to_string()),
+            ..Default::default()
+        });
+        let mut tls_plan = tls_plan("sha256:strict");
+        tls_plan.mtls_enabled = true;
+
+        for (family, address) in [
+            (IpFamily::IPv4, "0.0.0.0:9000"),
+            (IpFamily::IPv6, "[::]:9000"),
+        ] {
+            tenant.spec.network = Some(NetworkConfig {
+                ip_families: vec![family],
+                ..Default::default()
+            });
+            let statefulset = tenant
+                .new_statefulset_with_tls_plan_and_cluster_domain(
+                    &tenant.spec.pools[0],
+                    &tls_plan,
+                    "cluster.corp",
+                )
+                .unwrap();
+            let pod = statefulset.spec.unwrap().template.spec.unwrap();
+            let container = &pod.containers[0];
+            let command = container
+                .readiness_probe
+                .as_ref()
+                .and_then(|probe| probe.exec.as_ref())
+                .and_then(|exec| exec.command.as_ref())
+                .unwrap();
+            assert_eq!(
+                command,
+                &[
+                    "rustfs",
+                    "health",
+                    "--ready",
+                    "--server-name",
+                    "test-tenant-hl.default.svc.cluster.corp",
+                    "--timeout",
+                    "2",
+                ]
+            );
+            let listen_address = container
+                .env
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|env| env.name == "RUSTFS_ADDRESS")
+                .and_then(|env| env.value.as_deref());
+            assert_eq!(listen_address, Some(address));
         }
     }
 
