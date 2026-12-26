@@ -32,7 +32,7 @@ use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{Service, ServiceAccount};
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
-use kube::api::{DeleteParams, ListParams, Preconditions, PropagationPolicy};
+use kube::api::{DeleteParams, ListParams, Preconditions};
 use kube::runtime::controller::Action;
 use kube::runtime::events::EventType;
 use kube::{Resource, ResourceExt};
@@ -89,7 +89,6 @@ pub(super) enum ServiceReconcileOutcome {
 
 #[derive(Default)]
 pub(super) struct RemovedDecommissionedPoolCleanup {
-    pub(super) allowed_removed_pool_names: HashSet<String>,
     pub(super) any_reconciling: bool,
     pub(super) requeue_after: Option<Duration>,
 }
@@ -654,7 +653,19 @@ fn service_ip_families_managed_by_operator(service: &Service) -> bool {
         })
 }
 
-pub(super) async fn cleanup_removed_decommissioned_pool_statefulsets(
+fn removed_pool_is_decommissioned(tenant: &Tenant, pool_name: &str, ss_name: &str) -> bool {
+    tenant.status.as_ref().is_some_and(|status| {
+        status.pools.iter().any(|pool_status| {
+            (pool_status.name.as_deref() == Some(pool_name) || pool_status.ss_name == ss_name)
+                && matches!(
+                    pool_status.lifecycle_state,
+                    Some(PoolLifecycleState::Decommissioned)
+                )
+        })
+    })
+}
+
+pub(super) async fn validate_no_pool_rename(
     ctx: &Context,
     tenant: &Tenant,
     namespace: &str,
@@ -672,9 +683,9 @@ pub(super) async fn cleanup_removed_decommissioned_pool_statefulsets(
 
     let current_pool_names: HashSet<_> =
         tenant.spec.pools.iter().map(|p| p.name.as_str()).collect();
-    let tenant_prefix = format!("{}-", tenant.name());
     let mut cleanup = RemovedDecommissionedPoolCleanup::default();
-
+    let tenant_prefix = format!("{}-", tenant.name());
+    let mut existing_pool_names = HashSet::new();
     for ss in owned_statefulsets
         .iter()
         .filter(|ss| statefulset_owned_by_tenant(ss, tenant))
@@ -685,118 +696,20 @@ pub(super) async fn cleanup_removed_decommissioned_pool_statefulsets(
         let Some(pool_name) = ss_name.strip_prefix(&tenant_prefix) else {
             continue;
         };
-        if current_pool_names.contains(pool_name) {
-            continue;
-        }
-        if !removed_pool_is_decommissioned(tenant, pool_name, ss_name) {
-            continue;
-        }
-
-        cleanup
-            .allowed_removed_pool_names
-            .insert(pool_name.to_string());
-        if ss.metadata.deletion_timestamp.is_some() {
-            cleanup.mark_reconciling();
-            continue;
-        }
-
-        let delete_params = DeleteParams {
-            propagation_policy: Some(PropagationPolicy::Background),
-            ..DeleteParams::default()
-        };
-        debug!(
-            tenant = %tenant.name(),
-            namespace = %namespace,
-            pool = %pool_name,
-            statefulset = %ss_name,
-            "deleting StatefulSet for removed decommissioned pool"
-        );
-        let delete_requested = match ctx
-            .delete_with_params::<k8s_openapi::api::apps::v1::StatefulSet>(
-                ss_name,
-                namespace,
-                &delete_params,
-            )
-            .await
+        if ss.metadata.deletion_timestamp.is_none() {
+            // Only the pool lifecycle reconciler can authorize deletion while
+            // the spec still identifies the pool. A name can be reused.
+            existing_pool_names.insert(pool_name.to_owned());
+        } else if !current_pool_names.contains(pool_name)
+            && removed_pool_is_decommissioned(tenant, pool_name, ss_name)
         {
-            Ok(()) => true,
-            Err(error) if is_not_found_context_error(&error) => false,
-            Err(error) => {
-                let status_error = StatusError::from_context_error(&error);
-                patch_status_error(ctx, tenant, &status_error).await;
-                return Err(error.into());
-            }
-        };
-
-        if delete_requested {
             cleanup.mark_reconciling();
-            let _ = ctx
-                .record(
-                    tenant,
-                    EventType::Normal,
-                    "PoolRemoved",
-                    &format!(
-                        "Deleting StatefulSet '{}' after decommissioned pool was removed from spec",
-                        ss_name
-                    ),
-                )
-                .await;
         }
     }
-
-    Ok(cleanup)
-}
-
-fn removed_pool_is_decommissioned(tenant: &Tenant, pool_name: &str, ss_name: &str) -> bool {
-    tenant.status.as_ref().is_some_and(|status| {
-        status.pools.iter().any(|pool_status| {
-            (pool_status.name.as_deref() == Some(pool_name) || pool_status.ss_name == ss_name)
-                && matches!(
-                    pool_status.lifecycle_state,
-                    Some(PoolLifecycleState::Decommissioned)
-                )
-        })
-    })
-}
-
-pub(super) async fn validate_no_pool_rename(
-    ctx: &Context,
-    tenant: &Tenant,
-    namespace: &str,
-    allowed_removed_pool_names: &HashSet<String>,
-) -> Result<(), Error> {
-    let owned_statefulsets = context_result(
-        ctx.list_with_params::<k8s_openapi::api::apps::v1::StatefulSet>(
-            namespace,
-            &ListParams::default().labels(&format!("rustfs.tenant={}", tenant.name())),
-        )
-        .await,
-        ctx,
-        tenant,
-    )
-    .await?;
-
-    let current_pool_names: std::collections::HashSet<_> =
-        tenant.spec.pools.iter().map(|p| p.name.as_str()).collect();
-
-    let tenant_prefix = format!("{}-", tenant.name());
-    let existing_pool_names: std::collections::HashSet<String> = owned_statefulsets
-        .iter()
-        .filter(|ss| ss.metadata.deletion_timestamp.is_none())
-        .filter(|ss| statefulset_owned_by_tenant(ss, tenant))
-        .filter_map(|ss| {
-            ss.metadata
-                .name
-                .as_deref()
-                .and_then(|name| name.strip_prefix(&tenant_prefix))
-                .map(ToOwned::to_owned)
-        })
-        .collect();
 
     let mut removed_pool_names: Vec<_> = existing_pool_names
         .iter()
         .filter(|pool_name| !current_pool_names.contains(pool_name.as_str()))
-        .filter(|pool_name| !allowed_removed_pool_names.contains(*pool_name))
         .cloned()
         .collect();
     removed_pool_names.sort_unstable();
@@ -808,7 +721,7 @@ pub(super) async fn validate_no_pool_rename(
     added_pool_names.sort_unstable();
 
     if removed_pool_names.is_empty() {
-        return Ok(());
+        return Ok(cleanup);
     }
 
     warn!(
@@ -2643,6 +2556,45 @@ mod tests {
             .expect("custom ServiceAccount should remain user-managed");
 
         assert_eq!(request_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn removed_pool_status_never_authorizes_deleting_a_recreated_statefulset() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.metadata.uid = Some("tenant-uid".to_string());
+        let mut recorded = missing_pool_status(&tenant, "removed");
+        recorded.lifecycle_state = Some(PoolLifecycleState::Decommissioned);
+        let list = json!({
+            "apiVersion": "apps/v1", "kind": "StatefulSetList", "metadata": {},
+            "items": [{"metadata": {
+                "name": recorded.ss_name, "uid": "replacement",
+                "ownerReferences": [tenant.new_owner_ref()]
+            }}]
+        });
+        tenant.status = Some(crate::types::v1alpha1::status::Status {
+            pools: vec![recorded],
+            ..Default::default()
+        });
+        let service = service_fn(move |request: Request<Body>| {
+            let list = list.clone();
+            async move {
+                if request.uri().path().ends_with("/statefulsets") {
+                    assert_eq!(request.method(), Method::GET);
+                    Ok::<_, Infallible>(kube_response(StatusCode::OK, list))
+                } else {
+                    assert_ne!(request.method(), Method::DELETE);
+                    assert!(!request.uri().path().contains("/statefulsets/"));
+                    assert!(!request.uri().path().contains("/persistentvolumeclaims"));
+                    Ok(kube_response(StatusCode::OK, json!({})))
+                }
+            }
+        });
+        let ctx = Context::new(Client::new(service, "default"));
+        assert!(
+            validate_no_pool_rename(&ctx, &tenant, "default")
+                .await
+                .is_err()
+        );
     }
 
     #[test]
