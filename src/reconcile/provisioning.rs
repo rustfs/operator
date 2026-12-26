@@ -147,6 +147,7 @@ struct PreparedUserReconcile {
     user: ProvisioningUser,
     credentials: UserCredentials,
     exists: bool,
+    direct_policies_match: bool,
     ownership: ProvisioningUserOwnershipStatus,
     checkpoint: Option<ProvisioningUserStatus>,
 }
@@ -1308,8 +1309,8 @@ async fn prepare_user_reconcile(
         )));
     }
 
-    let exists = match client.user_exists(&credentials.access_key).await {
-        Ok(exists) => exists,
+    let existing_user = match client.get_user_info(&credentials.access_key).await {
+        Ok(info) => info,
         Err(error) => {
             let item = run.item_from_admin_error(
                 previous.as_ref(),
@@ -1327,6 +1328,7 @@ async fn prepare_user_reconcile(
         }
     };
 
+    let exists = existing_user.is_some();
     let mut ownership =
         match matching_user_ownership(previous.as_ref(), run.tenant, user, credentials) {
             Ok(ownership) => ownership,
@@ -1489,6 +1491,10 @@ async fn prepare_user_reconcile(
         user: user.clone(),
         credentials: credentials.clone(),
         exists,
+        direct_policies_match: existing_user.is_some_and(|info| {
+            info.policy_names.iter().collect::<BTreeSet<_>>()
+                == user.policies.iter().collect::<BTreeSet<_>>()
+        }),
         ownership,
         checkpoint: checkpoint_update,
     }))
@@ -1503,6 +1509,7 @@ async fn execute_prepared_user(
         user,
         credentials,
         exists,
+        direct_policies_match,
         mut ownership,
         ..
     } = prepared;
@@ -1527,9 +1534,10 @@ async fn execute_prepared_user(
 
     ownership.state = ProvisioningUserOwnershipState::Managed;
 
-    if let Err(error) = client
-        .set_user_policy(&credentials.access_key, &user.policies)
-        .await
+    if (credentials_applied || !direct_policies_match)
+        && let Err(error) = client
+            .set_user_policy(&credentials.access_key, &user.policies)
+            .await
     {
         let item = run.item_from_admin_error(
             previous.as_ref(),
@@ -1547,6 +1555,8 @@ async fn execute_prepared_user(
         "RustFS user was created and direct policy mapping was applied"
     } else if credentials_applied {
         "RustFS user credentials were updated and direct policy mapping was applied"
+    } else if direct_policies_match {
+        "RustFS user already matched the observed Secret and direct policy mapping"
     } else {
         "RustFS user already matched the observed Secret; direct policy mapping was applied"
     };
@@ -6046,6 +6056,104 @@ mod tests {
 
         assert!(matches!(error, CheckpointError::Permanent { .. }));
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn user_policy_retry_reads_direct_bindings_before_writing() -> std::io::Result<()> {
+        use axum::{body::Bytes, extract::Query};
+
+        #[derive(Default)]
+        struct Binding {
+            direct: String,
+            add_calls: usize,
+            set_calls: usize,
+        }
+        type Shared = Arc<Mutex<Binding>>;
+        let binding = Shared::default();
+        let router = Router::new()
+            .route(
+                "/rustfs/admin/v3/user-info",
+                get(|State(binding): State<Shared>| async move {
+                    axum::Json(serde_json::json!({
+                        "memberOf": ["readers"],
+                        "policyName": binding.lock().await.direct,
+                    }))
+                }),
+            )
+            .route(
+                "/rustfs/admin/v3/add-user",
+                put(|State(binding): State<Shared>| async move {
+                    binding.lock().await.add_calls += 1;
+                }),
+            )
+            .route(
+                "/rustfs/admin/v3/set-policy",
+                put(
+                    |State(binding): State<Shared>,
+                     Query(query): Query<BTreeMap<String, String>>| async move {
+                        let mut binding = binding.lock().await;
+                        binding.direct = query["policyName"].clone();
+                        binding.set_calls += 1;
+                        if binding.set_calls == 1 {
+                            // The server committed the mapping but lost the acknowledgement.
+                            let lost =
+                                Err::<Bytes, _>(std::io::Error::other("lost policy response"));
+                            return Body::from_stream(futures::stream::iter([lost]));
+                        }
+                        Body::empty()
+                    },
+                ),
+            )
+            .with_state(binding.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client =
+            RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
+        let ctx = empty_kube_context();
+        let mut user = provisioning_user("app-user", "app-user-secret", "read");
+        user.policies.push("write".into());
+        let policies =
+            BTreeMap::from([("read".into(), "{}".into()), ("write".into(), "{}".into())]);
+        let tenant = provisioning_test_tenant(user.clone(), ProvisioningStatus::default());
+        let mut previous = owned_user_status(ProvisioningUserOwnershipState::Managed, "5");
+
+        for (drift, version, expected_state, adds, sets) in [
+            (None, "5", ProvisioningItemState::Pending, 0, 1),
+            (None, "5", ProvisioningItemState::Ready, 0, 1),
+            (Some("write,read"), "5", ProvisioningItemState::Ready, 0, 1),
+            (Some("read"), "5", ProvisioningItemState::Ready, 0, 2),
+            (
+                Some("read,write,extra"),
+                "5",
+                ProvisioningItemState::Ready,
+                0,
+                3,
+            ),
+            (Some("read,other"), "5", ProvisioningItemState::Ready, 0, 4),
+            (None, "6", ProvisioningItemState::Ready, 1, 5),
+        ] {
+            if let Some(direct) = drift {
+                binding.lock().await.direct = direct.to_string();
+            }
+            let mut run = empty_run(&ctx, &tenant);
+            run.previous.users.push(previous);
+            previous = reconcile_user(
+                &mut run,
+                &client,
+                &policies,
+                &BTreeSet::new(),
+                &user,
+                &user_credentials(version),
+            )
+            .await;
+            assert_eq!(previous.state, expected_state.as_str());
+            let live = binding.lock().await;
+            assert_eq!((live.add_calls, live.set_calls), (adds, sets));
+            assert!(matches!(live.direct.as_str(), "read,write" | "write,read"));
+        }
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]
