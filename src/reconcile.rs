@@ -40,8 +40,7 @@ mod tls;
 const OUT_OF_SERVICE_TAINT_KEY: &str = "node.kubernetes.io/out-of-service";
 
 use phases::{
-    ServiceReconcileOutcome, cleanup_legacy_tenant_rbac,
-    cleanup_removed_decommissioned_pool_statefulsets, finalize_tenant_status,
+    ServiceReconcileOutcome, cleanup_legacy_tenant_rbac, finalize_tenant_status,
     harden_existing_tenant_workload_identity, maybe_cleanup_terminating_pods,
     reconcile_pool_statefulsets, reconcile_service_account, reconcile_services,
     validate_no_pool_rename, validate_tenant_prerequisites,
@@ -102,16 +101,7 @@ pub async fn reconcile_rustfs(tenant: Arc<Tenant>, ctx: Arc<Context>) -> Result<
         return Ok(requeue_after(duration));
     }
 
-    let removed_pool_cleanup =
-        cleanup_removed_decommissioned_pool_statefulsets(&ctx, &latest_tenant, &ns).await?;
-
-    validate_no_pool_rename(
-        &ctx,
-        &latest_tenant,
-        &ns,
-        &removed_pool_cleanup.allowed_removed_pool_names,
-    )
-    .await?;
+    let removed_pool_cleanup = validate_no_pool_rename(&ctx, &latest_tenant, &ns).await?;
 
     let lifecycle_decisions = reconcile_pool_lifecycle(&ctx, &latest_tenant, &ns).await?;
 

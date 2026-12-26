@@ -386,6 +386,12 @@ mod tests {
                             .unwrap();
                         match uri.path() {
                             "/rustfs/admin/v3/pools/list" => "[]".into_response(),
+                            "/rustfs/admin/v3/pools/status" => {
+                                r#"{"pool":{"id":1,"cmdline":"pool-b","lastUpdate":"2026-05-20T00:00:10Z","decommissionInfo":null},"admin_discovery":{}}"#.into_response()
+                            }
+                            "/rustfs/admin/v3/pools/decommission" | "/rustfs/admin/v3/pools/cancel" => {
+                                StatusCode::OK.into_response()
+                            }
                             "/rustfs/admin/v3/user-info" => {
                                 r#"{"policyName":"viewer"}"#.into_response()
                             }
@@ -421,6 +427,9 @@ mod tests {
             "fixture"
         );
         assert!(client.list_pools().await.unwrap().is_empty());
+        assert_eq!(client.pool_status_by_id("1").await.unwrap().id, 1);
+        client.start_pool_decommission_by_id("1").await.unwrap();
+        client.cancel_pool_decommission_by_id("1").await.unwrap();
         assert_eq!(
             client
                 .get_user_info("alice")
@@ -445,14 +454,21 @@ mod tests {
                 management_host.as_str(),
                 &[
                     "/rustfs/admin/v3/pools/list",
+                    "/rustfs/admin/v3/pools/status?by-id=true&pool=1",
+                    "/rustfs/admin/v3/pools/decommission?by-id=true&pool=1",
+                    "/rustfs/admin/v3/pools/cancel?by-id=true&pool=1",
                     "/rustfs/admin/v3/user-info?accessKey=alice",
                     "/rustfs/admin/v3/info",
                 ][..],
             ),
         ] {
             for path in expected {
-                let (_, uri, headers) = receiver.try_recv().unwrap();
+                let (method, uri, headers) = receiver.try_recv().unwrap();
                 assert_eq!(&uri, path);
+                if uri.starts_with("/rustfs/admin/v3/pools/") {
+                    let mutation = uri.contains("/decommission?") || uri.contains("/cancel?");
+                    assert_eq!(method, if mutation { Method::POST } else { Method::GET });
+                }
                 assert_eq!(headers[http::header::HOST], host);
                 let signed_headers = headers[http::header::AUTHORIZATION]
                     .to_str()

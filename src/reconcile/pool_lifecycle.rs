@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use k8s_openapi::api::apps::v1::StatefulSet;
-use kube::api::{DeleteParams, PropagationPolicy};
+use kube::api::{DeleteParams, Preconditions, PropagationPolicy};
 use kube::runtime::events::EventType;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
@@ -92,7 +92,7 @@ impl PoolMappingError {
     }
 
     fn is_retriable(&self) -> bool {
-        matches!(self, Self::ListFailed(_))
+        matches!(self, Self::ListFailed(_) | Self::NotFound(_))
     }
 }
 
@@ -263,7 +263,8 @@ async fn reconcile_single_pool_lifecycle(
                 "RustFS admin client unavailable for pool lifecycle request"
             );
             return retriable_decision(
-                Some(request.request_id.clone()),
+                request,
+                existing.as_ref(),
                 "RustfsAdminClientError",
                 &error.to_string(),
             );
@@ -284,7 +285,8 @@ async fn reconcile_single_pool_lifecycle(
                     "RustFS pool mapping is not ready"
                 );
                 return retriable_decision(
-                    Some(request.request_id.clone()),
+                    request,
+                    existing.as_ref(),
                     error.reason(),
                     error.message(),
                 );
@@ -306,146 +308,141 @@ async fn reconcile_single_pool_lifecycle(
                 );
             }
         };
+    let decision =
+        reconcile_pool_operation(&client, matched_pool, request, existing.as_ref()).await;
+    match decision {
+        PoolLifecycleDecision {
+            state: PoolLifecycleState::Decommissioned,
+            decommission: Some(status),
+            ..
+        } => cleanup_decommissioned_pool(ctx, tenant, namespace, pool, status).await,
+        other => other,
+    }
+}
+
+// The list maps the tenant pool to an ID. Only a fresh status for that ID can
+// authorize a write or completion, even after a previous request timed out.
+async fn reconcile_pool_operation(
+    client: &RustfsAdminClient,
+    mut matched_pool: MatchedRustfsPool,
+    request: &DecommissionRequest,
+    existing: Option<&PoolDecommissionStatus>,
+) -> PoolLifecycleDecision {
     let pool_id = matched_pool.item.id.to_string();
-
-    if cancel_without_decommission_info_is_noop(request, matched_pool.item.decommission.as_ref()) {
-        return active_lifecycle_decision();
-    }
-
-    let should_start = request.action == DecommissionAction::Start
-        && match should_start_decommission(
-            existing_state.as_ref(),
-            existing.as_ref(),
-            &matched_pool.item,
-            request,
-        ) {
-            Ok(should_start) => should_start,
-            Err(message) => {
-                return failed_decision(
-                    Some(request.request_id.clone()),
-                    "RustfsDecommissionAlreadyRunning",
-                    &message,
-                );
-            }
-        };
-    if should_start {
-        match client.start_pool_decommission_by_id(&pool_id).await {
-            Ok(()) => {
-                info!(
-                    tenant = %tenant.name(),
-                    namespace = %namespace,
-                    pool = %pool.name,
-                    rustfs_pool_id = %pool_id,
-                    request_id = %request.request_id,
-                    "started RustFS pool decommission"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    tenant = %tenant.name(),
-                    namespace = %namespace,
-                    pool = %pool.name,
-                    rustfs_pool_id = %pool_id,
-                    request_id = %request.request_id,
-                    reason = "RustfsDecommissionStartFailed",
-                    %error,
-                    "failed to start RustFS pool decommission"
-                );
-                return retriable_decision(
-                    Some(request.request_id.clone()),
-                    "RustfsDecommissionStartFailed",
-                    &error.to_string(),
-                );
-            }
-        }
-    }
-
-    let should_cancel = request.action == DecommissionAction::Cancel
-        && !matches!(
-            existing_state,
-            Some(PoolLifecycleState::DecommissionCanceled)
-        );
-    if should_cancel {
-        match client.cancel_pool_decommission_by_id(&pool_id).await {
-            Ok(()) => {
-                info!(
-                    tenant = %tenant.name(),
-                    namespace = %namespace,
-                    pool = %pool.name,
-                    rustfs_pool_id = %pool_id,
-                    request_id = %request.request_id,
-                    "canceled RustFS pool decommission"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    tenant = %tenant.name(),
-                    namespace = %namespace,
-                    pool = %pool.name,
-                    rustfs_pool_id = %pool_id,
-                    request_id = %request.request_id,
-                    reason = "RustfsDecommissionCancelFailed",
-                    %error,
-                    "failed to cancel RustFS pool decommission"
-                );
-                return retriable_decision(
-                    Some(request.request_id.clone()),
-                    "RustfsDecommissionCancelFailed",
-                    &error.to_string(),
-                );
-            }
-        }
-    }
-
-    let rustfs_status = match client.pool_status_by_id(&pool_id).await {
+    let observed = match client.pool_status_by_id(&pool_id).await {
         Ok(status) => status,
         Err(error) => {
-            warn!(
-                tenant = %tenant.name(),
-                namespace = %namespace,
-                pool = %pool.name,
-                rustfs_pool_id = %pool_id,
-                request_id = %request.request_id,
-                reason = "RustfsDecommissionStatusFailed",
-                %error,
-                "failed to query RustFS pool decommission status"
-            );
             return retriable_decision(
-                Some(request.request_id.clone()),
+                request,
+                existing,
                 "RustfsDecommissionStatusFailed",
                 &error.to_string(),
             );
         }
     };
-
-    if cancel_without_decommission_info_is_noop(request, rustfs_status.decommission.as_ref()) {
-        return active_lifecycle_decision();
-    }
-
-    let status = match decommission_status_from_rustfs(
+    let mut status = match decommission_status_from_rustfs(
         request,
-        &rustfs_status,
+        &observed,
         &matched_pool.expected_cmd_line,
         &matched_pool.expected_endpoint_set_hash,
     ) {
         Ok(status) => status,
         Err(message) => {
-            return failed_decision(
-                Some(request.request_id.clone()),
-                "RustfsPoolIdentityMismatch",
-                &message,
-            );
+            return retriable_decision(request, existing, "RustfsPoolIdentityMismatch", &message);
         }
     };
-    match lifecycle_state_from_status(&status) {
-        PoolLifecycleState::Decommissioned => {
-            cleanup_decommissioned_pool(ctx, tenant, namespace, pool, status).await
+    let bound = existing.filter(|previous| {
+        previous.request_id == status.request_id && previous.rustfs_pool_id.is_some()
+    });
+    if let Some(previous) = bound
+        && (previous.rustfs_pool_id != status.rustfs_pool_id
+            || previous.endpoint_set_hash != status.endpoint_set_hash
+            || (previous.started_at.is_some() && previous.started_at != status.started_at))
+    {
+        return retriable_decision(
+            request,
+            existing,
+            "RustfsPoolIdentityMismatch",
+            "RustFS pool or operation changed since the original request",
+        );
+    }
+    if observed.decommission.is_none()
+        && (matched_pool.item.decommission.is_some() || matched_pool.item.status != "active")
+    {
+        return retriable_decision(
+            request,
+            existing,
+            "RustfsDecommissionStatusFailed",
+            "RustFS pool list and status do not confirm an idle pool",
+        );
+    }
+    if cancel_without_decommission_info_is_noop(request, observed.decommission.as_ref()) {
+        return active_lifecycle_decision();
+    }
+    matched_pool.item.decommission = observed.decommission;
+    let submit = match request.action {
+        DecommissionAction::Start => {
+            match should_start_decommission(bound, &matched_pool.item, request) {
+                Ok(submit) => submit,
+                Err(message) => {
+                    return failed_decision(
+                        Some(request.request_id.clone()),
+                        "RustfsDecommissionAlreadyRunning",
+                        &message,
+                    );
+                }
+            }
         }
-        state => PoolLifecycleDecision {
-            state,
-            decommission: Some(status),
-            skip_workload_reconcile: true,
-        },
+        DecommissionAction::Cancel => {
+            if matches!(status.phase, Some(PoolDecommissionPhase::Running)) {
+                status.phase = Some(PoolDecommissionPhase::Pending);
+                !bound.is_some_and(|previous| {
+                    matches!(previous.phase, Some(PoolDecommissionPhase::Pending))
+                        && previous.started_at == status.started_at
+                })
+            } else {
+                false
+            }
+        }
+    };
+
+    if submit {
+        let (result, reason) = match request.action {
+            DecommissionAction::Start => {
+                // A retry of a failed/canceled operation starts a different run.
+                status.started_at = None;
+                status.completed_at = None;
+                status.progress = None;
+                (
+                    client.start_pool_decommission_by_id(&pool_id).await,
+                    "RustfsDecommissionStartFailed",
+                )
+            }
+            DecommissionAction::Cancel => (
+                client.cancel_pool_decommission_by_id(&pool_id).await,
+                "RustfsDecommissionCancelFailed",
+            ),
+        };
+        // Persist the binding even when the outcome is ambiguous. A read error
+        // before submission has no binding and must not suppress the first POST.
+        status.phase = Some(PoolDecommissionPhase::Pending);
+        if let Err(error) = result {
+            let attempted = if error.is_transient() {
+                Some(&status)
+            } else {
+                None
+            };
+            return retriable_decision(request, attempted, reason, &error.to_string());
+        }
+        info!(pool = %request.pool_name, rustfs_pool_id = %pool_id, request_id = %request.request_id,
+            action = ?request.action, "submitted RustFS pool decommission request");
+    } else if matched_pool.item.decommission.is_none() {
+        status.phase = Some(PoolDecommissionPhase::Pending);
+    }
+    PoolLifecycleDecision {
+        state: lifecycle_state_from_status(&status),
+        decommission: Some(status),
+        skip_workload_reconcile: true,
     }
 }
 
@@ -663,6 +660,13 @@ async fn verify_decommissioned_pool_for_cleanup(
         ))
     })?;
 
+    if existing.started_at.is_some() && existing.started_at != status.started_at {
+        return Err(Box::new(cleanup_retriable_decision(
+            existing.clone(),
+            "RustfsPoolIdentityMismatch",
+            "RustFS no longer reports the recorded decommission run; refusing cleanup",
+        )));
+    }
     if !matches!(status.phase, Some(PoolDecommissionPhase::Complete)) {
         return Err(Box::new(failed_decision(
             existing.request_id.clone(),
@@ -675,31 +679,23 @@ async fn verify_decommissioned_pool_for_cleanup(
 }
 
 fn should_start_decommission(
-    existing_state: Option<&PoolLifecycleState>,
-    existing: Option<&PoolDecommissionStatus>,
+    bound: Option<&PoolDecommissionStatus>,
     pool_item: &RustfsPoolListItem,
     request: &DecommissionRequest,
 ) -> Result<bool, String> {
-    if pool_item.status == "running" {
-        if existing
-            .and_then(|status| status.request_id.as_deref())
-            .is_some_and(|request_id| request_id == request.request_id)
-            || decommission_started_after_request(pool_item, request)
-        {
-            return Ok(false);
-        }
-
-        return Err(format!(
-            "RustFS already reports pool '{}' as decommissioning before request '{}' was observed",
-            pool_item.cmd_line, request.request_id
-        ));
+    if bound.is_some() || decommission_started_after_request(pool_item, request) {
+        return Ok(false);
     }
-
-    let same_request = matches!(existing_state, Some(PoolLifecycleState::Decommissioning))
-        && existing
-            .and_then(|status| status.request_id.as_deref())
-            .is_some_and(|request_id| request_id == request.request_id);
-    Ok(!same_request)
+    let Some(info) = pool_item.decommission.as_ref() else {
+        return Ok(true);
+    };
+    if info.failed == Some(true) || info.canceled == Some(true) {
+        return Ok(true);
+    }
+    Err(format!(
+        "RustFS already reports pool '{}' as decommissioning before request '{}' was observed",
+        pool_item.cmd_line, request.request_id
+    ))
 }
 
 fn decommission_started_after_request(
@@ -808,10 +804,45 @@ async fn cleanup_decommissioned_pool(
     pool: &Pool,
     mut status: PoolDecommissionStatus,
 ) -> PoolLifecycleDecision {
+    if !decommissioned_cleanup_needs_requeue(&status) {
+        return terminal_decision_from_existing(
+            Some(PoolLifecycleState::Decommissioned),
+            Some(status),
+        );
+    }
     let ss_name = format!("{}-{}", tenant.name(), pool.name);
     match ctx.get::<StatefulSet>(&ss_name, namespace).await {
-        Ok(statefulset) if statefulset.metadata.deletion_timestamp.is_none() => {
+        Ok(statefulset)
+            if statefulset.metadata.deletion_timestamp.is_none()
+                && !cleanup_already_authorized_or_complete(&status) =>
+        {
+            let Some(uid) = statefulset.metadata.uid.as_ref().filter(|uid| {
+                !uid.is_empty() && super::statefulset_owned_by_tenant(&statefulset, tenant)
+            }) else {
+                return cleanup_retriable_decision(
+                    status,
+                    "StatefulSetIdentityMismatch",
+                    "refusing to delete a StatefulSet without a matching tenant owner and UID",
+                );
+            };
+            if statefulset
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.persistent_volume_claim_retention_policy.as_ref())
+                .and_then(|policy| policy.when_deleted.as_deref())
+                .is_some_and(|policy| policy != "Retain")
+            {
+                return cleanup_retriable_decision(
+                    status,
+                    "StatefulSetPvcRetentionUnsafe",
+                    "refusing to delete a StatefulSet that does not retain its PVCs",
+                );
+            }
             let delete_params = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(uid.clone()),
+                    resource_version: statefulset.metadata.resource_version.clone(),
+                }),
                 propagation_policy: Some(PropagationPolicy::Background),
                 ..DeleteParams::default()
             };
@@ -868,24 +899,18 @@ async fn cleanup_decommissioned_pool(
             );
         }
         Err(error) if is_not_found_context_error(&error) => {
-            let was_retained = matches!(
-                status.cleanup.as_ref().map(|cleanup| &cleanup.state),
-                Some(PoolDecommissionCleanupState::PvcRetained)
-            );
             set_cleanup_status(&mut status, PoolDecommissionCleanupState::PvcRetained);
-            if !was_retained {
-                let _ = ctx
-                    .record(
-                        tenant,
-                        EventType::Normal,
-                        "PvcRetained",
-                        &format!(
-                            "StatefulSet '{}' is deleted after decommission; PVCs are retained",
-                            ss_name
-                        ),
-                    )
-                    .await;
-            }
+            let _ = ctx
+                .record(
+                    tenant,
+                    EventType::Normal,
+                    "PvcRetained",
+                    &format!(
+                        "StatefulSet '{}' is deleted after decommission; PVCs are retained",
+                        ss_name
+                    ),
+                )
+                .await;
         }
         Err(error) => {
             warn!(
@@ -1028,22 +1053,27 @@ fn failed_decision(
 }
 
 fn retriable_decision(
-    request_id: Option<String>,
+    request: &DecommissionRequest,
+    existing: Option<&PoolDecommissionStatus>,
     reason: &str,
     message: &str,
 ) -> PoolLifecycleDecision {
+    let mut status = existing
+        .filter(|status| status.request_id.as_ref() == Some(&request.request_id))
+        .cloned()
+        .unwrap_or_else(empty_decommission_status);
+    status.request_id = Some(request.request_id.clone());
+    if !matches!(status.phase, Some(PoolDecommissionPhase::Running)) {
+        status.phase = Some(PoolDecommissionPhase::Pending);
+    }
+    status.last_poll_time = Some(now_rfc3339());
+    status.last_error = Some(PoolDecommissionLastError {
+        reason: Some(reason.to_string()),
+        message: Some(message.to_string()),
+    });
     PoolLifecycleDecision {
         state: PoolLifecycleState::Decommissioning,
-        decommission: Some(PoolDecommissionStatus {
-            request_id,
-            phase: Some(PoolDecommissionPhase::Pending),
-            last_poll_time: Some(now_rfc3339()),
-            last_error: Some(PoolDecommissionLastError {
-                reason: Some(reason.to_string()),
-                message: Some(message.to_string()),
-            }),
-            ..empty_decommission_status()
-        }),
+        decommission: Some(status),
         skip_workload_reconcile: true,
     }
 }
@@ -1491,7 +1521,139 @@ mod tests {
             reason: None,
         };
 
-        assert!(should_start_decommission(None, None, &pool_item, &request).is_err());
+        assert!(should_start_decommission(None, &pool_item, &request).is_err());
+    }
+
+    fn matched_pool() -> MatchedRustfsPool {
+        MatchedRustfsPool {
+            item: RustfsPoolListItem {
+                id: 1,
+                cmd_line: "pool-a".to_string(),
+                last_update: "2026-05-20T00:00:10Z".to_string(),
+                total_size: None,
+                current_size: None,
+                used_size: None,
+                used: None,
+                status: "active".to_string(),
+                decommission: None,
+            },
+            expected_cmd_line: "pool-a".to_string(),
+            expected_endpoint_set_hash: endpoint_set_hash("pool-a"),
+        }
+    }
+
+    #[test]
+    fn existing_decommission_in_current_pool_list_is_not_submitted_again() {
+        let mut current = matched_pool().item;
+        current.status = "decommissioning".to_string();
+        current.decommission = Some(RustfsPoolDecommissionInfo {
+            start_time: Some("2026-05-20T00:00:10Z".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            should_start_decommission(None, &current, &start_request("pool-a")),
+            Ok(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_reconciliation_reads_status_first_and_never_replays_a_bound_request() {
+        use axum::{Json, response::IntoResponse};
+        use http::{Method, StatusCode};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = RustfsAdminClient::new_with_base_url_and_http_client(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture-access",
+            "fixture-secret",
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(500))
+                .build()
+                .unwrap(),
+        );
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let reply = Arc::new(Mutex::new(None));
+        let response = Arc::clone(&reply);
+        let app = axum::Router::new().fallback(move |method: Method, uri: http::Uri| {
+            tx.send(uri.to_string()).unwrap();
+            let response = response.lock().unwrap().clone();
+            async move {
+                if method == Method::POST {
+                    if uri.path().ends_with("/cancel") {
+                        // The server received cancel, but its acknowledgement never arrived.
+                        return std::future::pending().await;
+                    }
+                    return StatusCode::OK.into_response();
+                }
+                match response {
+                    Some(pool) => Json(json!({"pool":pool})).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let status = "/rustfs/admin/v3/pools/status?by-id=true&pool=1";
+        let start = start_request("pool-a");
+        let run = |request, previous| {
+            reconcile_pool_operation(&client, matched_pool(), request, previous)
+        };
+
+        let unavailable = run(&start, None).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert!(requests.try_recv().is_err());
+        assert!(unavailable.skip_workload_reconcile);
+        assert_eq!(unavailable.state, PoolLifecycleState::Decommissioning);
+
+        let mut pool = json!({"id":1, "cmdline":"pool-a", "lastUpdate":"2026-05-20T00:00:10Z"});
+        *reply.lock().unwrap() = Some(pool.clone());
+        let submitted = run(&start, unavailable.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            "/rustfs/admin/v3/pools/decommission?by-id=true&pool=1"
+        );
+        *reply.lock().unwrap() = None;
+        let lost = run(&start, submitted.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        *reply.lock().unwrap() = Some(pool.clone());
+        let pending = run(&start, lost.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            pending.decommission.as_ref().unwrap().phase,
+            Some(PoolDecommissionPhase::Pending)
+        );
+
+        pool["decommissionInfo"] = json!({"startTime":"2026-05-20T00:00:10Z"});
+        *reply.lock().unwrap() = Some(pool.clone());
+        let running = run(&start, pending.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert_eq!(
+            running.decommission.as_ref().unwrap().phase,
+            Some(PoolDecommissionPhase::Running)
+        );
+        let mut cancel = start_request_with_id("pool-a", "cancel-1");
+        cancel.action = DecommissionAction::Cancel;
+        let timeout = run(&cancel, running.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            "/rustfs/admin/v3/pools/cancel?by-id=true&pool=1"
+        );
+        assert!(timeout.decommission.as_ref().unwrap().last_error.is_some());
+        let retry = run(&cancel, timeout.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert!(requests.try_recv().is_err());
+        pool["decommissionInfo"]["canceled"] = json!(true);
+        *reply.lock().unwrap() = Some(pool);
+        let canceled = run(&cancel, retry.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert_eq!(canceled.state, PoolLifecycleState::DecommissionCanceled);
+        assert!(requests.try_recv().is_err());
+        server.abort();
     }
 
     #[test]
@@ -1542,6 +1704,61 @@ mod tests {
             &request,
             status.decommission.as_ref()
         ));
+    }
+
+    #[tokio::test]
+    async fn cleanup_is_bound_to_the_observed_statefulset_and_never_repeats_delete() {
+        use http::{Method, Request, Response};
+        use http_body_util::BodyExt;
+        use kube::{Client, client::Body};
+        use serde_json::{Value, json};
+        use std::convert::Infallible;
+        use tower::service_fn;
+
+        let pool = test_pool("pool-a");
+        let mut tenant = test_tenant(pool.clone());
+        tenant.metadata.uid = Some("tenant-uid".to_string());
+        let owner = tenant.new_owner_ref();
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let service = service_fn(move |request: Request<Body>| {
+            let tx = tx.clone();
+            let owner = owner.clone();
+            async move {
+                let mut object = json!({});
+                if request.uri().path().ends_with("/statefulsets/logs-pool-a") {
+                    tx.send(request.method().clone()).unwrap();
+                    if request.method() == Method::DELETE {
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        let params: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(
+                            params["preconditions"],
+                            json!({"uid":"observed","resourceVersion":"42"})
+                        );
+                    }
+                    object = json!({"metadata":{"uid":"observed", "resourceVersion":"42","ownerReferences":[owner]}});
+                } else {
+                    assert!(request.uri().path().ends_with("/events"));
+                }
+                Ok::<_, Infallible>(Response::new(Body::from(object.to_string().into_bytes())))
+            }
+        });
+        let ctx = Context::new(Client::new(service, "rustfs-system"));
+        let cleanup =
+            |status| cleanup_decommissioned_pool(&ctx, &tenant, "rustfs-system", &pool, status);
+        let mut status = empty_decommission_status();
+        status.phase = Some(PoolDecommissionPhase::Complete);
+        let deleting = cleanup(status).await.decommission.unwrap();
+        assert_eq!(calls.try_recv().unwrap(), Method::GET);
+        assert_eq!(calls.try_recv().unwrap(), Method::DELETE);
+        assert_eq!(
+            deleting.cleanup.as_ref().unwrap().state,
+            PoolDecommissionCleanupState::StatefulSetDeleting
+        );
+        let mut observed = cleanup(deleting).await.decommission.unwrap();
+        assert_eq!(calls.try_recv().unwrap(), Method::GET);
+        set_cleanup_status(&mut observed, PoolDecommissionCleanupState::PvcRetained);
+        assert_eq!(cleanup(observed.clone()).await.decommission, Some(observed));
+        assert!(calls.try_recv().is_err());
     }
 
     #[test]
