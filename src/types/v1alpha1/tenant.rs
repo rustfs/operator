@@ -421,6 +421,13 @@ impl TenantSpec {
                 {
                     insert(name);
                 }
+                if let Some(secret) = volume
+                    .csi
+                    .as_ref()
+                    .and_then(|csi| csi.node_publish_secret_ref.as_ref())
+                {
+                    insert(&secret.name);
+                }
                 if let Some(projected) = &volume.projected {
                     for source in projected.sources.iter().flatten() {
                         if let Some(secret) = &source.secret {
@@ -981,6 +988,13 @@ mod tests {
                 { "name": "secret-volume", "secret": { "secretName": "volume-secret" } },
                 { "name": "config-volume", "configMap": { "name": "volume-config" } },
                 {
+                    "name": "csi-volume",
+                    "csi": {
+                        "driver": "secrets-store.csi.k8s.io",
+                        "nodePublishSecretRef": { "name": "csi-node-secret" }
+                    }
+                },
+                {
                     "name": "projected-volume",
                     "projected": {
                         "sources": [
@@ -995,7 +1009,11 @@ mod tests {
 
         assert_eq!(
             spec.referenced_secret_names(),
-            BTreeSet::from(["projected-secret".to_string(), "volume-secret".to_string(),])
+            BTreeSet::from([
+                "csi-node-secret".to_string(),
+                "projected-secret".to_string(),
+                "volume-secret".to_string(),
+            ])
         );
         assert_eq!(
             spec.referenced_config_map_names(),

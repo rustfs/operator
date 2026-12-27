@@ -444,6 +444,30 @@ mod tests {
     }
 
     #[test]
+    fn csi_node_publish_secret_is_indexed_for_event_routing() {
+        let index = TenantReferenceIndex::default();
+        let mut tenant = tenant_fixture("tenant-csi", "storage");
+        tenant.spec.additional_volumes = serde_json::from_value(serde_json::json!([
+            {
+                "name": "csi-volume",
+                "csi": {
+                    "driver": "secrets-store.csi.k8s.io",
+                    "nodePublishSecretRef": { "name": "csi-node-secret" }
+                }
+            }
+        ]))
+        .expect("CSI volume should deserialize");
+
+        index.apply_event(&Event::Apply(tenant));
+
+        assert_single_ref(
+            &index.refs_for_secret(Some("storage"), Some("csi-node-secret")),
+            "tenant-csi",
+            "storage",
+        );
+    }
+
+    #[test]
     fn custom_user_secret_updates_do_not_drop_shared_tenant_references() {
         let index = TenantReferenceIndex::default();
         let mut tenant_a = tenant_fixture("tenant-a", "storage");
