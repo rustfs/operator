@@ -1820,6 +1820,25 @@ mod resource_namespace_scope_tests {
             super::Error::ResourceNamespaceNotAllowed { namespace } if namespace == "default"
         ));
 
+        let mut csi_tenant = crate::tests::create_test_tenant(None, None);
+        csi_tenant.spec.additional_volumes = serde_json::from_value(serde_json::json!([
+            {
+                "name": "csi-volume",
+                "csi": {
+                    "driver": "secrets-store.csi.k8s.io",
+                    "nodePublishSecretRef": { "name": "csi-node-secret" }
+                }
+            }
+        ]))
+        .expect("additional CSI volume should deserialize");
+        assert!(matches!(
+            ctx.validate_resource_reference_scope(&csi_tenant)
+                .unwrap_err(),
+            super::Error::ResourceNamespaceNotAllowed { namespace } if namespace == "default"
+        ));
+        csi_tenant.metadata.namespace = Some("rustfs-tenants".to_string());
+        assert!(ctx.validate_resource_reference_scope(&csi_tenant).is_ok());
+
         let mut allowed_tenant = crate::tests::create_test_tenant(None, None);
         allowed_tenant.metadata.namespace = Some("rustfs-tenants".to_string());
         allowed_tenant.spec.creds_secret = Some(corev1::LocalObjectReference {

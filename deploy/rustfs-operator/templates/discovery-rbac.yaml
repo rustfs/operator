@@ -1,13 +1,14 @@
-{{- if and .Values.rbac.create .Values.discovery.resourceNamespaces -}}
+{{- $discovery := default dict .Values.discovery -}}
+{{- if and .Values.rbac.create $discovery.resourceNamespaces -}}
 {{- $root := . -}}
 {{- $roleName := include "rustfs-operator.resourceDiscoveryRoleName" . -}}
-{{- range $namespace := uniq .Values.discovery.resourceNamespaces }}
+{{- range $namespace := uniq $discovery.resourceNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $roleName }}
-  namespace: {{ $namespace }}
+  namespace: {{ $namespace | quote }}
   labels:
     {{- include "rustfs-operator.labels" $root | nindent 4 }}
 rules:
@@ -19,7 +20,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $roleName }}
-  namespace: {{ $namespace }}
+  namespace: {{ $namespace | quote }}
   labels:
     {{- include "rustfs-operator.labels" $root | nindent 4 }}
 roleRef:
@@ -29,6 +30,6 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "rustfs-operator.serviceAccountName" $root }}
-    namespace: {{ include "rustfs-operator.namespace" $root }}
+    namespace: {{ include "rustfs-operator.namespace" $root | quote }}
 {{- end }}
 {{- end }}

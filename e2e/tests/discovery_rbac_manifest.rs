@@ -15,7 +15,7 @@
 use serde_yaml_ng::Value;
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -70,6 +70,88 @@ fn default_chart_keeps_cluster_wide_secret_and_configmap_discovery() {
             .all(|(name, _)| name != "OPERATOR_DISCOVERY_RESOURCE_NAMESPACES"),
         "default chart must not set a discovery namespace scope"
     );
+}
+
+#[test]
+fn chart_without_discovery_values_keeps_cluster_wide_discovery() {
+    let chart = chart_without_discovery_values();
+    let Some(render) = helm_template_at(chart.path(), &[]) else {
+        return;
+    };
+    assert!(
+        render.status.success(),
+        "chart without discovery values failed to render: {}",
+        String::from_utf8_lossy(&render.stderr)
+    );
+    let documents = yaml_documents(&stdout(&render), "chart without discovery values");
+    let cluster_role = find_document(&documents, "ClusterRole", "rustfs-operator")
+        .expect("ClusterRole is rendered without discovery values");
+    let rules = cluster_role["rules"]
+        .as_sequence()
+        .expect("ClusterRole rules are a sequence");
+    assert!(
+        rules.iter().any(|rule| {
+            yaml_strings(&rule["resources"]) == BTreeSet::from(["configmaps", "secrets"])
+                && yaml_strings(&rule["verbs"]) == BTreeSet::from(["get", "list", "watch"])
+        }),
+        "a chart without discovery values must keep the cluster-wide Secret and ConfigMap read rule"
+    );
+    assert!(
+        find_document(&documents, "Role", DISCOVERY_ROLE).is_none(),
+        "a chart without discovery values must not create discovery Roles"
+    );
+    assert!(
+        find_document(&documents, "RoleBinding", DISCOVERY_ROLE).is_none(),
+        "a chart without discovery values must not create discovery RoleBindings"
+    );
+    assert!(
+        env_values(&documents, "rustfs-operator")
+            .iter()
+            .all(|(name, _)| name != "OPERATOR_DISCOVERY_RESOURCE_NAMESPACES"),
+        "a chart without discovery values must not set a discovery namespace scope"
+    );
+}
+
+#[test]
+fn quoted_discovery_namespaces_render_exact_namespace_strings() {
+    for namespace in ["null", "123", "on"] {
+        let set = format!("discovery.resourceNamespaces[0]={namespace}");
+        let Some(render) = helm_template(&["--set-string", &set]) else {
+            return;
+        };
+        assert!(
+            render.status.success(),
+            "namespace {namespace} chart render failed: {}",
+            String::from_utf8_lossy(&render.stderr)
+        );
+        let documents = yaml_documents(&stdout(&render), "quoted discovery namespace chart");
+        let role = find_document(&documents, "Role", DISCOVERY_ROLE)
+            .unwrap_or_else(|| panic!("missing discovery Role for namespace {namespace}"));
+        assert_eq!(
+            role["metadata"]["namespace"].as_str(),
+            Some(namespace),
+            "discovery Role namespace must remain the exact string {namespace}"
+        );
+        let binding = find_document(&documents, "RoleBinding", DISCOVERY_ROLE)
+            .unwrap_or_else(|| panic!("missing discovery RoleBinding for namespace {namespace}"));
+        assert_eq!(
+            binding["metadata"]["namespace"].as_str(),
+            Some(namespace),
+            "discovery RoleBinding namespace must remain the exact string {namespace}"
+        );
+        assert_eq!(
+            binding["subjects"][0]["namespace"].as_str(),
+            Some("default"),
+            "ServiceAccount subject namespace must remain the exact string for {namespace}"
+        );
+        let env = env_values(&documents, "rustfs-operator");
+        assert!(
+            env.iter().any(|(name, value)| {
+                name == "OPERATOR_DISCOVERY_RESOURCE_NAMESPACES" && value == namespace
+            }),
+            "operator discovery environment must use the exact namespace string {namespace}"
+        );
+    }
 }
 
 #[test]
@@ -235,6 +317,10 @@ fn repository_root() -> PathBuf {
 }
 
 fn helm_template(arguments: &[&str]) -> Option<Output> {
+    helm_template_at(&repository_root().join("deploy/rustfs-operator"), arguments)
+}
+
+fn helm_template_at(chart: &Path, arguments: &[&str]) -> Option<Output> {
     if Command::new("helm").arg("version").output().is_err() {
         assert!(
             std::env::var_os("CI").is_none(),
@@ -248,11 +334,48 @@ fn helm_template(arguments: &[&str]) -> Option<Output> {
         Command::new("helm")
             .arg("template")
             .arg("rustfs-operator")
-            .arg(repository_root().join("deploy/rustfs-operator"))
+            .arg(chart)
             .args(arguments)
             .output()
             .expect("helm template runs"),
     )
+}
+
+fn chart_without_discovery_values() -> tempfile::TempDir {
+    let source = repository_root().join("deploy/rustfs-operator");
+    let chart = tempfile::tempdir().expect("temporary chart directory is created");
+    copy_directory(&source, chart.path());
+
+    let values_path = chart.path().join("values.yaml");
+    let values = std::fs::read_to_string(&values_path).expect("chart values file exists");
+    let mut values: Value = serde_yaml_ng::from_str(&values).expect("chart values are valid YAML");
+    assert!(
+        values
+            .as_mapping_mut()
+            .expect("chart values are a mapping")
+            .remove("discovery")
+            .is_some(),
+        "chart values declare discovery"
+    );
+    std::fs::write(
+        &values_path,
+        serde_yaml_ng::to_string(&values).expect("chart values serialize"),
+    )
+    .expect("chart values are written");
+    chart
+}
+
+fn copy_directory(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).expect("destination directory is created");
+    for entry in std::fs::read_dir(source).expect("source directory is readable") {
+        let entry = entry.expect("directory entry is readable");
+        let target = destination.join(entry.file_name());
+        if entry.file_type().expect("entry type is readable").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("chart file is copied");
+        }
+    }
 }
 
 fn stdout(output: &Output) -> String {
