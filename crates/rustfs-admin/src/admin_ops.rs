@@ -193,6 +193,10 @@ impl RustfsAdminClient {
             Err(err) if err.is_not_found() => return Ok(None),
             Err(err) => return Err(err),
         };
+        Self::user_info(id, &user).map(Some)
+    }
+
+    fn user_info(id: &str, user: &Value) -> Result<RustfsUserInfo, RustfsClientError> {
         if user["name"] != format!("users/{id}")
             || user["accessKey"] != id
             || user["policyStatus"]["state"] != "AVAILABLE"
@@ -205,11 +209,11 @@ impl RustfsAdminClient {
             .iter()
             .map(|p| member(p.as_str().ok_or(Invalid)?, "policies/").map(str::to_owned))
             .collect::<Result<_, _>>()?;
-        Ok(Some(RustfsUserInfo {
+        Ok(RustfsUserInfo {
             policy_names,
-            etag: field(&user, "etag").ok().map(str::to_owned),
-            access_etag: field(&user, "accessEtag").ok().map(str::to_owned),
-        }))
+            etag: field(user, "etag").ok().map(str::to_owned),
+            access_etag: field(user, "accessEtag").ok().map(str::to_owned),
+        })
     }
 
     pub async fn user_exists(&self, id: &str) -> Result<bool, RustfsClientError> {
@@ -290,30 +294,100 @@ impl RustfsAdminClient {
         Ok(())
     }
 
-    pub async fn remove_user(&self, id: &str) -> Result<(), RustfsClientError> {
-        let path = user_path(id)?;
-        let user = match self.admin_json("GET", &path, &[], None).await {
-            Ok(user) => user,
-            Err(err) if err.is_not_found() => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        if user["name"] != format!("users/{id}") || user["accessKey"] != id {
+    /// COSI owns a dedicated user. Only a V5 not-found receipt proves absence,
+    /// and neither hidden sections nor additional memberships are safe to revoke.
+    pub async fn grant_user(&self, id: &str) -> Result<Option<RustfsUserInfo>, RustfsClientError> {
+        let path = format!("{ADMIN}/{}", user_path(id)?);
+        let response = self
+            .send_admin_response("GET", &path, "view=DETAIL", "", None)
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            let error: Value = response.json().await.map_err(|_| Invalid)?;
+            let info = &error["error"]["details"][0];
+            if error["error"]["code"] == 404
+                && error["error"]["status"] == "NOT_FOUND"
+                && info["reason"] == "NOT_FOUND"
+                && info["domain"] == "admin.rustfs.com"
+            {
+                return Ok(None);
+            }
             return Err(Invalid);
         }
-        let etag = field(&user, "etag")?;
-        match self
-            .admin_json(
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(RustfsClientError::unexpected_response(response).await);
+        }
+        let user: Value = response.json().await.map_err(|_| Invalid)?;
+        if user["groupStatus"]["state"] != "AVAILABLE"
+            || user["groupNames"] != json!([])
+            || user["keyStatus"]["state"] != "AVAILABLE"
+            || user["serviceAccountCount"] != "0"
+        {
+            return Err(Invalid);
+        }
+        let info = Self::user_info(id, &user)?;
+        if info.etag.is_none() || info.access_etag.is_none() {
+            return Err(Invalid);
+        }
+        Ok(Some(info))
+    }
+
+    /// Use only the saved grant revision. A retry after a lost detach receipt
+    /// can proceed with an empty binding on the same principal, never a replacement.
+    pub async fn revoke_grant(
+        &self,
+        id: &str,
+        policy: &str,
+        user_etag: &str,
+        access_etag: &str,
+    ) -> Result<(), RustfsClientError> {
+        let Some(mut user) = self.grant_user(id).await? else {
+            return Ok(());
+        };
+        if user.etag.as_deref() != Some(user_etag) {
+            return Err(Invalid);
+        }
+        if !user.policy_names.is_empty() {
+            if user.policy_names != [policy] || user.access_etag.as_deref() != Some(access_etag) {
+                return Err(Invalid);
+            }
+            let reply=self.admin_json("POST",&format!("{}:setAccess", user_path(id)?),&[],
+                Some(json!({"etag":access_etag, "policies":[],"requestId":Uuid::new_v4().to_string()}))).await?;
+            if reply["name"] != format!("users/{id}")
+                || reply["accessKey"] != id
+                || reply["etag"] != user_etag
+            {
+                return Err(Invalid);
+            }
+            let next = field(&reply, "accessEtag")?;
+            user = self.grant_user(id).await?.ok_or(Invalid)?;
+            if user.etag.as_deref() != Some(user_etag)
+                || !user.policy_names.is_empty()
+                || user.access_etag.as_deref() != Some(next)
+            {
+                return Err(Invalid);
+            }
+        }
+        let query = build_canonical_query(&[
+            ("etag", user.etag.as_deref().ok_or(Invalid)?),
+            ("requestId", &Uuid::new_v4().to_string()),
+        ]);
+        let response = self
+            .send_admin_response(
                 "DELETE",
-                &path,
-                &[("etag", etag), ("requestId", &Uuid::new_v4().to_string())],
+                &format!("{ADMIN}/{}", user_path(id)?),
+                &query,
+                "",
                 None,
             )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(err) if err.is_not_found() => Ok(()),
-            Err(err) => Err(err),
+            .await?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(RustfsClientError::unexpected_response(response).await);
         }
+        let receipt: Value = response.json().await.map_err(|_| Invalid)?;
+        if receipt != json!({}) || self.grant_user(id).await?.is_some() {
+            return Err(Invalid);
+        }
+        Ok(())
     }
 
     pub async fn list_tier_names(&self) -> Result<BTreeSet<String>, RustfsClientError> {

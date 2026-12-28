@@ -130,7 +130,10 @@ pub async fn resolve_backend(
         claim.grant_name == grant_name
             && claim.backend_id == backend
             && claim.account_id == account_id
-            && matches!(claim.state, ClaimState::Ready | ClaimState::Revoked)
+            && matches!(
+                claim.state,
+                ClaimState::Ready | ClaimState::Revoking | ClaimState::Revoked
+            )
     }) {
         return Err(Status::failed_precondition(
             "COSI revocation target does not match the recorded owner",
