@@ -27,11 +27,13 @@ All notable changes to RustFS Operator are documented in this file. The format i
 - Tenant `spec.podAnnotations` adds custom annotations to the Pod template of every storage pool.
 - The Operator Helm chart accepts `dashboard.annotations` on every bundled Grafana dashboard ConfigMap, including the annotation used by a Grafana sidecar to select a folder.
 - The Operator Helm chart can install the storage recording rules required by the main Grafana dashboard as a `PrometheusRule`. Set `dashboard.prometheusRule.enabled=true` to enable it; it is disabled by default and requires the Prometheus Operator CRDs. The rules are vendored from RustFS revision `7d8ba20`, the same revision as the dashboards.
-- The COSI driver accepts an optional `publicEndpoint` parameter on `BucketAccessClass`. When set, it is written into the BucketAccess credentials instead of `endpoint`, which the driver keeps using for RustFS admin calls. This lets clients use a public S3 endpoint that does not expose the admin API.
+- The COSI driver accepts an optional `publicEndpoint` parameter on `BucketAccessClass` for the S3 URL in BucketAccess credentials. The driver continues to use `endpoint` for bucket operations.
 - Added `TENANT_MTLS_READINESS_PROBE=rustfs` (and `RUSTFS_MTLS_READINESS_PROBE=rustfs`) to run the built-in `rustfs health --ready --insecure --timeout 2` mTLS readiness probe on RustFS images carrying `rustfs health` (including distroless images without `curl`), while keeping `curl` (also accepted as `exec`) as the default and `tcp` / `tcpSocket` for older distroless images.
 
 ### Changed
 
+- Schedule downtime to upgrade RustFS, the Operator and COSI together. Apply the updated Tenant CRD before restarting the Operator. Tenant Pods set `RUSTFS_ADMIN_LEGACY_ON_S3=false` and require Admin V5 on port `9001`, separate from S3 on `9000`. Map each COSI S3 endpoint to its management URL in `cosiDriver.managementEndpoints`. Management requests never fall back to older Admin APIs.
+- Finish pending IAM changes, COSI grants and revocations, and pool decommissions before shutdown. The new Tenant status and COSI records track request IDs, resource revisions and pool runs. Older operations without matching records require manual review. Migrate unverified managed users to new access keys.
 - The Operator Console uses the RustFS theme and navigation, with namespace and state filters, mobile tenant cards, and tenant-specific deletion confirmations. The tenant menu includes instructions for opening a cluster-internal Console from a local browser.
 
 ### Fixed
