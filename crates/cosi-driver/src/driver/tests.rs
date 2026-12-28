@@ -113,7 +113,9 @@ async fn listener_fixture(management: bool) -> (String, Calls, tokio::task::Join
     let host = listener.local_addr().unwrap().to_string();
     let expected_host = host.clone();
     let (sender, receiver) = mpsc::unbounded_channel();
+    let users = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
     let router = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+        let users=users.clone();
         let sender = sender.clone();
         let expected_host = expected_host.clone();
         async move {
@@ -129,14 +131,24 @@ async fn listener_fixture(management: bool) -> (String, Calls, tokio::task::Join
                     .split(';')
                     .any(|name| name == "host")
             );
-            sender.send((method, uri.path().to_string())).unwrap();
-            if uri.path().ends_with("/user-info")
-                && (!management || uri.query() != Some("accessKey=ba-legacy"))
-            {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::OK
-            }
+            sender.send((method.clone(), uri.path().to_string())).unwrap();
+            let path=uri.path();
+            if !management {assert!(!path.starts_with("/rustfs/admin/"));return (StatusCode::OK,axum::Json(json!({}))); }
+            let mut users=users.lock().unwrap();
+            let (status,body)=if path=="/rustfs/admin/v5/users"{
+                let id=uri.query().unwrap().split("userId=").nth(1).unwrap();
+                assert!(users.insert(id.to_string()));
+                (StatusCode::OK,json!({"name":format!("users/{id}"),"accessKey":id}))
+            }else if let Some(id)=path.strip_prefix("/rustfs/admin/v5/users/"){
+                let id=id.trim_end_matches(":setAccess");
+                if !users.contains(id){ (StatusCode::NOT_FOUND,json!({"error":{"status":"NOT_FOUND"}})) }
+                else if method==Method::DELETE {users.remove(id);(StatusCode::OK,json!({}))}
+                else {(StatusCode::OK,json!({"name":format!("users/{id}"),"accessKey":id,"policies":[],"policyStatus":{"state":"AVAILABLE"},"etag":"rev","accessEtag":"rev"}))}
+            }else if path=="/rustfs/admin/v5/policies"{
+                let id=uri.query().unwrap().split('&').find_map(|p|p.strip_prefix("policyId=")).unwrap();
+                (StatusCode::OK,json!({"name":format!("policies/{id}")}))
+            }else{(StatusCode::NOT_FOUND,json!({"error":{"status":"NOT_FOUND"}}))};
+            (status,axum::Json(body))
         }
     });
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -192,25 +204,19 @@ async fn routes_cosi_operations_after_management_cutover() {
         .driver_create_bucket(create("cosi-bucket"))
         .await
         .unwrap();
-    let original = legacy
+    let missing = legacy
+        .driver_grant_bucket_access(grant("ba-legacy"))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::FailedPrecondition);
+    assert_calls(&mut data_calls, &[(Method::PUT, "/cosi-bucket")]);
+    let mapping = serde_json::from_value(json!({(data.as_str()):{"endpoint":management}})).unwrap();
+    let split = Driver::new(kube, mapping);
+    let original = split
         .driver_grant_bucket_access(grant("ba-legacy"))
         .await
         .unwrap()
         .into_inner();
-    assert_calls(
-        &mut data_calls,
-        &[
-            (Method::PUT, "/cosi-bucket"),
-            (Method::GET, "/rustfs/admin/v3/user-info"),
-            (Method::PUT, "/rustfs/admin/v3/add-user"),
-            (Method::PUT, "/rustfs/admin/v3/add-canned-policy"),
-            (Method::PUT, "/rustfs/admin/v3/set-policy"),
-        ],
-    );
-
-    let mapping =
-        serde_json::from_value(json!({(data.as_str()): {"endpoint": management}})).unwrap();
-    let split = Driver::new(kube, mapping);
     split
         .driver_create_bucket(create("cosi-new-bucket"))
         .await
@@ -274,15 +280,26 @@ async fn routes_cosi_operations_after_management_cutover() {
     assert_calls(
         &mut management_calls,
         &[
-            (Method::GET, "/rustfs/admin/v3/user-info"),
-            (Method::PUT, "/rustfs/admin/v3/add-canned-policy"),
-            (Method::PUT, "/rustfs/admin/v3/set-policy"),
-            (Method::GET, "/rustfs/admin/v3/user-info"),
-            (Method::PUT, "/rustfs/admin/v3/add-user"),
-            (Method::PUT, "/rustfs/admin/v3/add-canned-policy"),
-            (Method::PUT, "/rustfs/admin/v3/set-policy"),
-            (Method::DELETE, "/rustfs/admin/v3/remove-user"),
-            (Method::DELETE, "/rustfs/admin/v3/remove-user"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::POST, "/rustfs/admin/v5/users"),
+            (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
+            (Method::POST, "/rustfs/admin/v5/policies"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::POST, "/rustfs/admin/v5/users/ba-legacy:setAccess"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
+            (Method::POST, "/rustfs/admin/v5/policies"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::POST, "/rustfs/admin/v5/users/ba-legacy:setAccess"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-new"),
+            (Method::POST, "/rustfs/admin/v5/users"),
+            (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-new"),
+            (Method::POST, "/rustfs/admin/v5/policies"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-new"),
+            (Method::POST, "/rustfs/admin/v5/users/ba-new:setAccess"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::DELETE, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
         ],
     );
     management_task.abort();

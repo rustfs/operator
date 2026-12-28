@@ -14,7 +14,7 @@
 
 //! Per-pool PodDisruptionBudgets derived from the erasure layout RustFS reports.
 
-use super::pool_lifecycle::{expected_pool_cmd_line, rustfs_admin_client, same_cmd_line};
+use super::pool_lifecycle::{endpoint_set_hash, expected_pool_cmd_line, rustfs_admin_client};
 use super::{Error, context_result, object_owned_by_tenant};
 use crate::context::{self, Context, is_kube_not_found};
 use crate::sts::rustfs_client::{RustfsPoolListItem, RustfsServerInfo};
@@ -33,7 +33,7 @@ use tracing::{debug, warn};
 /// How long to wait before re-reading the layout while it is unknown or drives are offline.
 pub(super) const POD_DISRUPTION_BUDGET_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
-const DRIVE_STATE_OK: &str = "ok";
+const DRIVE_STATE_OK: &str = "ONLINE";
 const FIELD_MANAGER: &str = "rustfs-operator";
 
 /// Reconciles one PodDisruptionBudget per pool.
@@ -208,7 +208,7 @@ fn pool_allowance(
     let pool_id = layouts
         .pools
         .iter()
-        .find(|item| same_cmd_line(&item.cmd_line, &cmd_line))
+        .find(|item| item.endpoint_set_hash == endpoint_set_hash(&cmd_line))
         .map(|item| item.id)
         .ok_or_else(|| format!("RustFS pool list has no pool with cmdline '{cmd_line}'"))?;
     let expected_drives = usize::try_from(pool.servers)
@@ -798,15 +798,11 @@ mod tests {
             ));
             let cmd_line = expected_pool_cmd_line(tenant, "default", pool, ctx.cluster_domain())
                 .expect("pool cmdline");
-            pools.push(
-                serde_json::from_value(json!({
-                    "id": index,
-                    "cmdline": cmd_line,
-                    "lastUpdate": "",
-                    "status": "active"
-                }))
-                .expect("pool list item"),
-            );
+            pools.push(RustfsPoolListItem {
+                id: index,
+                endpoint_set_hash: endpoint_set_hash(&cmd_line),
+                ..Default::default()
+            });
         }
         PoolLayouts {
             info: RustfsServerInfo {

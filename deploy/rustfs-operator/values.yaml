@@ -377,7 +377,7 @@ cosiDriver:
   # Log level for the driver (trace, debug, info, warn, error)
   logLevel: info
 
-  # Privileged driver configuration for split listeners, keyed by the exact COSI
+  # Required for IAM grant and revoke, keyed by the exact COSI
   # class endpoint (S3 URL). The management CA must be readable by the driver.
   # managementEndpoints:
   #   "https://tenant-s3.example.com":

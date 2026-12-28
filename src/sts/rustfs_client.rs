@@ -127,18 +127,11 @@ impl RustfsAdminClient {
             credentials.access_key,
             credentials.secret_key,
         );
-        if tenant.spec.uses_management_endpoint() {
-            let service = tenant.management_service_name();
-            return client
-                .0
-                .with_management_endpoint(
-                    format!("http://{service}.{namespace}.svc:9001"),
-                    None,
-                    None,
-                )
-                .map(Self);
-        }
-        Ok(client)
+        let service = tenant.management_service_name();
+        client
+            .0
+            .with_management_endpoint(format!("http://{service}.{namespace}.svc:9001"), None, None)
+            .map(Self)
     }
 
     pub async fn from_tls_tenant_for_sts(
@@ -176,18 +169,15 @@ impl RustfsAdminClient {
                 client_identity,
             ),
         }?;
-        if tenant.spec.uses_management_endpoint() {
-            let service_fqdn = tenant.management_service_fqdn(&namespace, cluster_domain);
-            return client
-                .0
-                .with_management_endpoint(
-                    format!("https://{service_fqdn}:9001"),
-                    ca_pem.as_deref(),
-                    identity,
-                )
-                .map(Self);
-        }
-        Ok(client)
+        let service_fqdn = tenant.management_service_fqdn(&namespace, cluster_domain);
+        client
+            .0
+            .with_management_endpoint(
+                format!("https://{service_fqdn}:9001"),
+                ca_pem.as_deref(),
+                identity,
+            )
+            .map(Self)
     }
 
     pub async fn load_tenant_tls_client_identity(
@@ -353,12 +343,98 @@ mod tests {
     use tower::service_fn;
 
     #[tokio::test]
+    async fn v5_pages_use_opaque_tokens_and_reject_cycles_and_failed_conditional_writes() {
+        use axum::{Json, Router, response::IntoResponse};
+        use serde_json::json;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(
+            move |method: Method, uri: http::Uri, body: axum::body::Bytes| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((method.clone(), uri.to_string(), body)).unwrap();
+                    match (method, uri.path(), uri.query()) {
+                        (Method::GET, "/rustfs/admin/v5/policies", Some("pageSize=100")) => Json(
+                            json!({"policies":[{"name":"policies/read"}],"nextPageToken":"a+/=%"}),
+                        )
+                        .into_response(),
+                        (
+                            Method::GET,
+                            "/rustfs/admin/v5/policies",
+                            Some("pageSize=100&pageToken=a%2B%2F%3D%25"),
+                        ) => Json(json!({"policies":[{"name":"policies/write"}]})).into_response(),
+                        (Method::GET, "/rustfs/admin/v5/policies/read", None) => {
+                            Json(json!({"name":"policies/read","document":{"v":1},"etag":"v1"}))
+                                .into_response()
+                        }
+                        (Method::GET, "/rustfs/admin/v5/policies/write", None) => {
+                            Json(json!({"name":"policies/write","document":{"v":2},"etag":"v2"}))
+                                .into_response()
+                        }
+                        (Method::PATCH, "/rustfs/admin/v5/policies/read", _) => {
+                            StatusCode::CONFLICT.into_response()
+                        }
+                        (Method::GET, "/rustfs/admin/v5/tiers", _) => {
+                            Json(json!({"tiers":[],"nextPageToken":"repeated"})).into_response()
+                        }
+                        _ => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+            },
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = RustfsAdminClient::new_with_base_url(origin, "access", "secret");
+        let policies = client.list_canned_policies().await.unwrap();
+        assert_eq!(policies["read"], r#"{"v":1}"#);
+        assert_eq!(policies["write"], r#"{"v":2}"#);
+        client
+            .add_canned_policy("read", &policies["read"])
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.add_canned_policy("read", &policies["write"]).await,
+            Err(RustfsClientError::UnexpectedStatus {
+                status: StatusCode::CONFLICT,
+                ..
+            })
+        ));
+        assert!(matches!(
+            client.list_tier_names().await,
+            Err(RustfsClientError::ParseResponseFailed)
+        ));
+        let mut calls = Vec::new();
+        while let Ok(call) = rx.try_recv() {
+            calls.push(call);
+        }
+        assert_eq!(calls.len(), 9);
+        let writes = calls
+            .iter()
+            .filter(|(method, _, _)| method != Method::GET)
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 1);
+        let (method, path, body) = writes[0];
+        assert_eq!(*method, Method::PATCH);
+        assert!(
+            path.starts_with("/rustfs/admin/v5/policies/read?requestId=")
+                && path.ends_with("&updateMask=document")
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+            json!({"name":"policies/read","document":{"v":2},"etag":"v1"})
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn separate_management_listener_never_sends_admin_requests_to_s3() {
         let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let management = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let data_host = data.local_addr().unwrap().to_string();
         let management_host = management.local_addr().unwrap().to_string();
-        let redirect = format!("http://{data_host}/rustfs/admin/v3/info");
+        let redirect = format!("http://{data_host}/rustfs/admin/v5/clusterSnapshot");
         let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel();
         let (management_tx, mut management_rx) = tokio::sync::mpsc::unbounded_channel();
         let data = tokio::spawn(async move {
@@ -385,17 +461,16 @@ mod tests {
                             .send((method, uri.to_string(), headers))
                             .unwrap();
                         match uri.path() {
-                            "/rustfs/admin/v3/pools/list" => "[]".into_response(),
-                            "/rustfs/admin/v3/pools/status" => {
-                                r#"{"pool":{"id":1,"cmdline":"pool-b","lastUpdate":"2026-05-20T00:00:10Z","decommissionInfo":null},"admin_discovery":{}}"#.into_response()
+                            "/rustfs/admin/v5/pools" => {
+                                axum::Json(serde_json::json!({"pools":[{"poolIndex":1,"name":"pools/one","state":"DECOMMISSIONING","endpointSetHash":"hash","decommission":{"name":"decommissions/one","pools":["pools/one"],"etag":"job","progress":{"state":"RUNNING"}}}],"snapshotEtag":"topology","decommissionStatus":{"state":"AVAILABLE"}})).into_response()
                             }
-                            "/rustfs/admin/v3/pools/decommission" | "/rustfs/admin/v3/pools/cancel" => {
-                                StatusCode::OK.into_response()
+                            "/rustfs/admin/v5/decommissions" | "/rustfs/admin/v5/decommissions/one:cancel" => {
+                                axum::Json(serde_json::json!({"name":"decommissions/one","pools":["pools/one"],"etag":"job","progress":{"state":"RUNNING"}})).into_response()
                             }
-                            "/rustfs/admin/v3/user-info" => {
-                                r#"{"policyName":"viewer"}"#.into_response()
+                            "/rustfs/admin/v5/users/alice" => {
+                                axum::Json(serde_json::json!({"name":"users/alice","accessKey":"alice","policies":["policies/viewer"],"policyStatus":{"state":"AVAILABLE"}})).into_response()
                             }
-                            "/rustfs/admin/v3/info" => (
+                            "/rustfs/admin/v5/clusterSnapshot" => (
                                 StatusCode::TEMPORARY_REDIRECT,
                                 [(http::header::LOCATION, redirect)],
                                 "",
@@ -426,10 +501,11 @@ mod tests {
             client.assume_role(None, 900).await.unwrap().access_key_id,
             "fixture"
         );
-        assert!(client.list_pools().await.unwrap().is_empty());
-        assert_eq!(client.pool_status_by_id("1").await.unwrap().id, 1);
-        client.start_pool_decommission_by_id("1").await.unwrap();
-        client.cancel_pool_decommission_by_id("1").await.unwrap();
+        let list = client.list_pools().await.unwrap();
+        let status = client.pool_status(&list[0]).await.unwrap();
+        assert_eq!(status.id, 1);
+        client.start_pool_decommission(&status).await.unwrap();
+        client.cancel_pool_decommission(&status).await.unwrap();
         assert_eq!(
             client
                 .get_user_info("alice")
@@ -453,20 +529,24 @@ mod tests {
                 &mut management_rx,
                 management_host.as_str(),
                 &[
-                    "/rustfs/admin/v3/pools/list",
-                    "/rustfs/admin/v3/pools/status?by-id=true&pool=1",
-                    "/rustfs/admin/v3/pools/decommission?by-id=true&pool=1",
-                    "/rustfs/admin/v3/pools/cancel?by-id=true&pool=1",
-                    "/rustfs/admin/v3/user-info?accessKey=alice",
-                    "/rustfs/admin/v3/info",
+                    "/rustfs/admin/v5/pools?pageSize=100",
+                    "/rustfs/admin/v5/pools?pageSize=100&view=OPERATIONS",
+                    "/rustfs/admin/v5/decommissions?requestId=",
+                    "/rustfs/admin/v5/decommissions/one:cancel",
+                    "/rustfs/admin/v5/users/alice?view=DETAIL",
+                    "/rustfs/admin/v5/clusterSnapshot?sections=storage&sections=system&sections=usage",
                 ][..],
             ),
         ] {
             for path in expected {
                 let (method, uri, headers) = receiver.try_recv().unwrap();
-                assert_eq!(&uri, path);
-                if uri.starts_with("/rustfs/admin/v3/pools/") {
-                    let mutation = uri.contains("/decommission?") || uri.contains("/cancel?");
+                if path.ends_with("requestId=") {
+                    assert_eq!(uri.strip_prefix(path).unwrap().len(), 36);
+                } else {
+                    assert_eq!(&uri, path);
+                }
+                if uri.starts_with("/rustfs/admin/v5/") {
+                    let mutation = uri.contains("/decommissions");
                     assert_eq!(method, if mutation { Method::POST } else { Method::GET });
                 }
                 assert_eq!(headers[http::header::HOST], host);

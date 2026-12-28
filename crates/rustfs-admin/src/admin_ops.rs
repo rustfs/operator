@@ -12,377 +12,439 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Admin operations boundary:
-//!   - user CRUD and policy queries/expression on `/rustfs/admin/v3/*`
-//!   - only admin protocol semantics live here; transport/signing is delegated.
+//! Signed management calls. Each mutation is sent once, against the observed revision.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use super::helpers::{
-    body_mentions_not_found, build_canonical_query, extract_canned_policy_document,
-    is_absent_resource, parse_tiers, uri_encode,
-};
+use super::helpers::{build_canonical_query, uri_encode};
 use super::{
-    ADD_CANNED_POLICY_PATH, ADD_USER_PATH, INFO_CANNED_POLICY_PATH, JSON_CONTENT_TYPE,
-    LIST_CANNED_POLICIES_PATH, REMOVE_USER_PATH, RustfsAdminClient, RustfsClientError,
-    RustfsServerInfo, RustfsServerInfoResponse, RustfsTier, RustfsTierConfig, RustfsUserInfo,
-    SERVER_INFO_PATH, SET_POLICY_PATH, TIER_PATH, USER_INFO_PATH,
+    ADMIN, JSON_CONTENT_TYPE, RustfsAdminClient, RustfsClientError, RustfsTier, RustfsTierConfig,
+    RustfsUserInfo,
 };
-use reqwest::StatusCode;
-use serde_json::Value;
+use RustfsClientError::ParseResponseFailed as Invalid;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
-fn parse_user_info_policy_names(body: &Value) -> Vec<String> {
-    let Some(field) = body
-        .get("policyName")
-        .or_else(|| body.get("policy_name"))
-        .or_else(|| body.get("PolicyName"))
-    else {
-        return Vec::new();
-    };
+pub(super) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, RustfsClientError> {
+    value[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Invalid)
+}
 
-    match field {
-        Value::String(raw) => raw
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| item.as_str())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-        _ => Vec::new(),
+pub(super) fn member<'a>(name: &'a str, prefix: &str) -> Result<&'a str, RustfsClientError> {
+    name.strip_prefix(prefix)
+        .filter(|id| valid_id(id))
+        .ok_or(Invalid)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty()
+        && !matches!(id, "." | "..")
+        && !id.contains(['/', '\\'])
+        && !id.chars().any(char::is_control)
+}
+
+fn user_path(id: &str) -> Result<String, RustfsClientError> {
+    if !valid_id(id) {
+        return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
     }
+    Ok(format!("users/{}", uri_encode(id)))
+}
+
+fn policy_path(id: &str) -> Result<String, RustfsClientError> {
+    if !valid_id(id) {
+        return Err(RustfsClientError::InvalidPolicyName);
+    }
+    Ok(format!("policies/{}", uri_encode(id)))
 }
 
 impl RustfsAdminClient {
-    // Admin duties: user and policy management APIs.
-    // (Candidly scoped to tenant admin operations.)
-
-    /// Query RustFS admin policy endpoint.
-    pub async fn get_canned_policy(&self, policy_name: &str) -> Result<String, RustfsClientError> {
-        if policy_name.trim().is_empty() {
-            return Err(RustfsClientError::InvalidPolicyName);
-        }
-
-        let query = build_canonical_query(&[("name", policy_name)]);
-        let body = self
-            .send_admin_request("GET", INFO_CANNED_POLICY_PATH, &query, "", None)
-            .await?;
-
-        extract_canned_policy_document(&body)
-    }
-
-    /// Add or replace a RustFS canned policy through the admin API.
-    pub async fn add_canned_policy(
+    pub(super) async fn admin_json(
         &self,
-        policy_name: &str,
-        policy_document: &str,
-    ) -> Result<(), RustfsClientError> {
-        if policy_name.trim().is_empty() {
-            return Err(RustfsClientError::InvalidPolicyName);
-        }
-        serde_json::from_str::<Value>(policy_document)
-            .map_err(|_| RustfsClientError::InvalidPolicyDocument)?;
-
-        let query = build_canonical_query(&[("name", policy_name)]);
-        let response = self
-            .send_admin_response(
-                "PUT",
-                ADD_CANNED_POLICY_PATH,
-                &query,
-                policy_document,
-                Some(JSON_CONTENT_TYPE),
+        method: &str,
+        path: &str,
+        params: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<Value, RustfsClientError> {
+        let content = body.as_ref().map(|_| JSON_CONTENT_TYPE);
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let raw = self
+            .send_admin_request(
+                method,
+                &format!("{ADMIN}/{path}"),
+                &build_canonical_query(params),
+                &payload,
+                content,
             )
             .await?;
+        serde_json::from_str(&raw).map_err(|_| Invalid)
+    }
 
-        if !response.status().is_success() {
-            return Err(RustfsClientError::unexpected_response(response).await);
+    pub(super) async fn pages(
+        &self,
+        collection: &str,
+        view: Option<&str>,
+    ) -> Result<Vec<Value>, RustfsClientError> {
+        let mut pages = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut token = String::new();
+        loop {
+            let mut query = vec![("pageSize", "100")];
+            if let Some(view) = view {
+                query.push(("view", view));
+            }
+            if !token.is_empty() {
+                query.push(("pageToken", &token));
+            }
+            let page = self.admin_json("GET", collection, &query, None).await?;
+            if !page[collection].is_array() {
+                return Err(Invalid);
+            }
+            token = match page.get("nextPageToken") {
+                None => String::new(),
+                Some(Value::String(t)) => t.clone(),
+                _ => return Err(Invalid),
+            };
+            pages.push(page);
+            if token.is_empty() {
+                return Ok(pages);
+            }
+            if !seen.insert(token.clone()) {
+                return Err(Invalid);
+            }
         }
+    }
 
+    async fn policy(&self, id: &str) -> Result<Value, RustfsClientError> {
+        let policy = self.admin_json("GET", &policy_path(id)?, &[], None).await?;
+        if policy["name"] != format!("policies/{id}") || !policy["document"].is_object() {
+            return Err(Invalid);
+        }
+        Ok(policy)
+    }
+
+    pub async fn get_canned_policy(&self, id: &str) -> Result<String, RustfsClientError> {
+        Ok(self.policy(id).await?["document"].to_string())
+    }
+
+    pub async fn add_canned_policy(&self, id: &str, raw: &str) -> Result<(), RustfsClientError> {
+        let path = policy_path(id)?;
+        let document = serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or(RustfsClientError::InvalidPolicyDocument)?;
+        let request = Uuid::new_v4().to_string();
+        let written = match self.policy(id).await {
+            Ok(current) => {
+                if current["document"] == document {
+                    return Ok(());
+                }
+                let etag = field(&current, "etag")?;
+                self.admin_json(
+                    "PATCH",
+                    &path,
+                    &[("updateMask", "document"), ("requestId", &request)],
+                    Some(json!({"name":current["name"],"etag":etag,"document":document})),
+                )
+                .await?
+            }
+            Err(err) if err.is_not_found() => {
+                self.admin_json(
+                    "POST",
+                    "policies",
+                    &[("policyId", id), ("requestId", &request)],
+                    Some(json!({"document":document})),
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
+        if written["name"] != format!("policies/{id}") {
+            return Err(Invalid);
+        }
         Ok(())
     }
 
     pub async fn list_canned_policies(
         &self,
     ) -> Result<BTreeMap<String, String>, RustfsClientError> {
-        let body = self
-            .send_admin_request("GET", LIST_CANNED_POLICIES_PATH, "", "", None)
-            .await?;
-        let policies = serde_json::from_str::<BTreeMap<String, Value>>(&body)
-            .map_err(|_| RustfsClientError::ParseResponseFailed)?;
-
-        policies
-            .into_iter()
-            .map(|(name, policy)| {
-                let raw = serde_json::to_string(&policy)
-                    .map_err(|_| RustfsClientError::ParseResponseFailed)?;
-                let policy = extract_canned_policy_document(&raw)
-                    .map_err(|_| RustfsClientError::ParseResponseFailed)?;
-                let policy = serde_json::from_str::<Value>(&policy)
-                    .map_err(|_| RustfsClientError::ParseResponseFailed)?;
-
-                serde_json::to_string(&policy)
-                    .map(|document| (name, document))
-                    .map_err(|_| RustfsClientError::ParseResponseFailed)
-            })
-            .collect()
+        let mut result = BTreeMap::new();
+        for page in self.pages("policies", None).await? {
+            for row in page["policies"].as_array().ok_or(Invalid)? {
+                let id = member(field(row, "name")?, "policies/")?;
+                if result.contains_key(id) {
+                    return Err(Invalid);
+                }
+                result.insert(id.to_owned(), self.get_canned_policy(id).await?);
+            }
+        }
+        Ok(result)
     }
 
-    /// Names of the remote tiers registered in RustFS.
+    pub async fn get_user_info(
+        &self,
+        id: &str,
+    ) -> Result<Option<RustfsUserInfo>, RustfsClientError> {
+        let user = match self
+            .admin_json("GET", &user_path(id)?, &[("view", "DETAIL")], None)
+            .await
+        {
+            Ok(user) => user,
+            Err(err) if err.is_not_found() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if user["name"] != format!("users/{id}")
+            || user["accessKey"] != id
+            || user["policyStatus"]["state"] != "AVAILABLE"
+        {
+            return Err(Invalid);
+        }
+        let policy_names = user["policies"]
+            .as_array()
+            .ok_or(Invalid)?
+            .iter()
+            .map(|p| member(p.as_str().ok_or(Invalid)?, "policies/").map(str::to_owned))
+            .collect::<Result<_, _>>()?;
+        Ok(Some(RustfsUserInfo {
+            policy_names,
+            etag: field(&user, "etag").ok().map(str::to_owned),
+            access_etag: field(&user, "accessEtag").ok().map(str::to_owned),
+        }))
+    }
+
+    pub async fn user_exists(&self, id: &str) -> Result<bool, RustfsClientError> {
+        Ok(self.get_user_info(id).await?.is_some())
+    }
+
+    pub async fn add_user(&self, id: &str, secret: &str) -> Result<(), RustfsClientError> {
+        user_path(id)?;
+        if secret.is_empty() {
+            return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
+        }
+        let user = self
+            .admin_json(
+                "POST",
+                "users",
+                &[("userId", id), ("requestId", &Uuid::new_v4().to_string())],
+                Some(json!({"secretKey":secret})),
+            )
+            .await?;
+        if user["name"] != format!("users/{id}") || user["accessKey"] != id {
+            return Err(Invalid);
+        }
+        Ok(())
+    }
+
+    pub async fn reset_user_secret(
+        &self,
+        id: &str,
+        secret: &str,
+        observed: &RustfsUserInfo,
+    ) -> Result<(), RustfsClientError> {
+        if secret.is_empty() {
+            return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
+        }
+        let etag = observed.etag.as_deref().ok_or(Invalid)?;
+        let receipt = self
+            .admin_json(
+                "POST",
+                &format!("{}:resetSecret", user_path(id)?),
+                &[],
+                Some(json!({"newSecretKey":secret,"etag":etag})),
+            )
+            .await?;
+        receipt["sessionsRevoked"].as_bool().ok_or(Invalid)?;
+        Ok(())
+    }
+
+    pub async fn set_user_policy(
+        &self,
+        id: &str,
+        policies: &[String],
+    ) -> Result<(), RustfsClientError> {
+        if policies.is_empty() || policies.iter().any(|p| !valid_id(p)) {
+            return Err(RustfsClientError::InvalidPolicyName);
+        }
+        let prior = self.get_user_info(id).await?.ok_or(Invalid)?;
+        if prior.policy_names.iter().collect::<BTreeSet<_>>()
+            == policies.iter().collect::<BTreeSet<_>>()
+        {
+            return Ok(());
+        }
+        let etag = prior.access_etag.ok_or(Invalid)?;
+        let refs = policies
+            .iter()
+            .map(|id| format!("policies/{id}"))
+            .collect::<Vec<_>>();
+        let response = self
+            .admin_json(
+                "POST",
+                &format!("{}:setAccess", user_path(id)?),
+                &[],
+                Some(json!({"etag":etag,"policies":refs,"requestId":Uuid::new_v4().to_string()})),
+            )
+            .await?;
+        if response["name"] != format!("users/{id}") || response["accessKey"] != id {
+            return Err(Invalid);
+        }
+        Ok(())
+    }
+
+    pub async fn remove_user(&self, id: &str) -> Result<(), RustfsClientError> {
+        let path = user_path(id)?;
+        let user = match self.admin_json("GET", &path, &[], None).await {
+            Ok(user) => user,
+            Err(err) if err.is_not_found() => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if user["name"] != format!("users/{id}") || user["accessKey"] != id {
+            return Err(Invalid);
+        }
+        let etag = field(&user, "etag")?;
+        match self
+            .admin_json(
+                "DELETE",
+                &path,
+                &[("etag", etag), ("requestId", &Uuid::new_v4().to_string())],
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_not_found() => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn list_tier_names(&self) -> Result<BTreeSet<String>, RustfsClientError> {
-        Ok(self
-            .list_tiers()
-            .await?
-            .into_iter()
-            .map(|tier| tier.config.name)
-            .collect())
+        let mut names = BTreeSet::new();
+        for page in self.pages("tiers", Some("BASIC")).await? {
+            for row in page["tiers"].as_array().ok_or(Invalid)? {
+                if !names.insert(field(row, "name")?.to_owned()) {
+                    return Err(Invalid);
+                }
+            }
+        }
+        Ok(names)
     }
 
-    /// Remote tiers registered in RustFS. Secret keys in the response are dropped while parsing.
     pub async fn list_tiers(&self) -> Result<Vec<RustfsTier>, RustfsClientError> {
-        let body = self
-            .send_admin_request("GET", TIER_PATH, "", "", None)
-            .await?;
-        parse_tiers(&body)
+        let mut tiers = BTreeMap::new();
+        for page in self.pages("tiers", Some("WITH_STATS")).await? {
+            for row in page["tiers"].as_array().ok_or(Invalid)? {
+                let tier = parse_tier(row)?;
+                if tiers.insert(tier.config.name.clone(), tier).is_some() {
+                    return Err(Invalid);
+                }
+            }
+        }
+        Ok(tiers.into_values().collect())
     }
 
-    /// Register an S3-style remote tier. Without `force`, RustFS rejects a remote prefix that
-    /// already holds objects with HTTP 409.
     pub async fn add_tier(
         &self,
         config: &RustfsTierConfig,
         access_key: &str,
         secret_key: &str,
         force: bool,
-    ) -> Result<(), RustfsClientError> {
-        if config.name.trim().is_empty() || config.tier_type.trim().is_empty() {
+    ) -> Result<String, RustfsClientError> {
+        if !valid_id(&config.name) || config.tier_type.trim().is_empty() {
             return Err(RustfsClientError::InvalidTierName);
         }
-        if access_key.trim().is_empty() {
-            return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
-        }
-        if secret_key.is_empty() {
-            return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
-        }
-
-        let mut body = serde_json::Map::new();
-        body.insert("type".to_string(), Value::from(config.tier_type.as_str()));
-        body.insert("name".to_string(), Value::from(config.name.as_str()));
-        body.insert(
-            config.tier_type.clone(),
-            serde_json::json!({
-                "name": config.name,
-                "endpoint": config.endpoint,
-                "accessKey": access_key,
-                "secretKey": secret_key,
-                "bucket": config.bucket,
-                "prefix": config.prefix,
-                "region": config.region,
-            }),
-        );
-        let body = Value::Object(body).to_string();
-        let query = build_canonical_query(&[("force", if force { "true" } else { "false" })]);
-
-        self.send_admin_request("PUT", TIER_PATH, &query, &body, Some(JSON_CONTENT_TYPE))
-            .await
-            .map(|_| ())
+        let credentials = tier_credentials(access_key, secret_key)?;
+        let source = json!({"provider":config.tier_type,"endpoint":config.endpoint,"bucket":config.bucket,"region":config.region,"prefix":config.prefix});
+        let result = self
+            .admin_json(
+                "POST",
+                "tiers",
+                &[
+                    ("tierId", &config.name),
+                    ("requestId", &Uuid::new_v4().to_string()),
+                ],
+                Some(json!({"source":source,"credentials":credentials,"force":force})),
+            )
+            .await?;
+        check_tier(&result, &config.name)
     }
 
-    /// Replace the credentials of a registered tier. RustFS only allows credentials to change
-    /// on an existing tier; endpoint, bucket and prefix are fixed at registration.
     pub async fn edit_tier_credentials(
         &self,
-        tier_name: &str,
+        tier: &RustfsTier,
         access_key: &str,
         secret_key: &str,
-    ) -> Result<(), RustfsClientError> {
-        if tier_name.trim().is_empty() {
+    ) -> Result<String, RustfsClientError> {
+        if !valid_id(&tier.config.name) {
             return Err(RustfsClientError::InvalidTierName);
         }
-        if access_key.trim().is_empty() {
-            return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
-        }
-        if secret_key.is_empty() {
-            return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
-        }
-
-        let body = serde_json::json!({
-            "access": access_key,
-            "secret": secret_key,
-        })
-        .to_string();
-        let path = format!("{TIER_PATH}/{}", uri_encode(tier_name));
-
-        self.send_admin_request("POST", &path, "", &body, Some(JSON_CONTENT_TYPE))
-            .await
-            .map(|_| ())
-    }
-
-    pub async fn server_info(&self) -> Result<RustfsServerInfo, RustfsClientError> {
-        let body = self
-            .send_admin_request("GET", SERVER_INFO_PATH, "", "", None)
+        let name = format!("tiers/{}", uri_encode(&tier.config.name));
+        let credentials = tier_credentials(access_key, secret_key)?;
+        let etag = tier.etag.as_deref().ok_or(Invalid)?;
+        let result = self
+            .admin_json(
+                "PATCH",
+                &name,
+                &[
+                    ("updateMask", "credentials"),
+                    ("requestId", &Uuid::new_v4().to_string()),
+                ],
+                Some(json!({"name":name,"etag":etag,"credentials":credentials})),
+            )
             .await?;
-        serde_json::from_str::<RustfsServerInfoResponse>(&body)
-            .map(|response| response.info)
-            .map_err(|_| RustfsClientError::ParseResponseFailed)
-    }
-
-    /// Fetch IAM user info. Returns `Ok(None)` when the user does not exist.
-    pub async fn get_user_info(
-        &self,
-        access_key: &str,
-    ) -> Result<Option<RustfsUserInfo>, RustfsClientError> {
-        if access_key.trim().is_empty() {
-            return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
-        }
-
-        let query = build_canonical_query(&[("accessKey", access_key)]);
-        let response = self
-            .send_admin_response("GET", USER_INFO_PATH, &query, "", None)
-            .await?;
-
-        if response.status().is_success() {
-            let body = response
-                .text()
-                .await
-                .map_err(|_| RustfsClientError::RequestFailed)?;
-            // Existence probes (and some test fixtures) return an empty 200 body.
-            // Treat any successful response as "user exists"; parse policies when present.
-            if body.trim().is_empty() {
-                return Ok(Some(RustfsUserInfo {
-                    policy_names: Vec::new(),
-                }));
-            }
-            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            return Ok(Some(RustfsUserInfo {
-                policy_names: parse_user_info_policy_names(&parsed),
-            }));
-        }
-
-        let status = response.status();
-        let (body, truncated) = RustfsClientError::limited_response_body(response).await;
-        if is_absent_resource(status, &body) {
-            return Ok(None);
-        }
-
-        Err(RustfsClientError::unexpected_status_with_limited_body(
-            status, &body, truncated,
-        ))
-    }
-
-    pub async fn user_exists(&self, access_key: &str) -> Result<bool, RustfsClientError> {
-        Ok(self.get_user_info(access_key).await?.is_some())
-    }
-
-    /// Create a user, or reset an existing user's password (RustFS's
-    /// MinIO-admin-compatible `add-user` is an upsert: PUT-ing an existing
-    /// access key resets its secret key). Callers rely on this to rotate a
-    /// user's password atomically when the driver's local credential Secret
-    /// had to be regenerated.
-    pub async fn add_user(
-        &self,
-        access_key: &str,
-        secret_key: &str,
-    ) -> Result<(), RustfsClientError> {
-        if access_key.trim().is_empty() {
-            return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
-        }
-        if secret_key.is_empty() {
-            return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
-        }
-
-        let body = serde_json::json!({
-            "secretKey": secret_key,
-            "status": "enabled",
-        })
-        .to_string();
-        let query = build_canonical_query(&[("accessKey", access_key)]);
-
-        self.send_admin_request("PUT", ADD_USER_PATH, &query, &body, Some(JSON_CONTENT_TYPE))
-            .await
-            .map(|_| ())
-    }
-
-    pub async fn set_user_policy(
-        &self,
-        access_key: &str,
-        policies: &[String],
-    ) -> Result<(), RustfsClientError> {
-        if access_key.trim().is_empty() {
-            return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
-        }
-        if policies.is_empty() || policies.iter().any(|policy| policy.trim().is_empty()) {
-            return Err(RustfsClientError::InvalidPolicyName);
-        }
-
-        let policy_names = policies.join(",");
-        let query = build_canonical_query(&[
-            ("isGroup", "false"),
-            ("policyName", policy_names.as_str()),
-            ("userOrGroup", access_key),
-        ]);
-
-        self.send_admin_request("PUT", SET_POLICY_PATH, &query, "", None)
-            .await
-            .map(|_| ())
-    }
-
-    /// Remove a RustFS user. Missing users are treated as success (idempotent).
-    pub async fn remove_user(&self, access_key: &str) -> Result<(), RustfsClientError> {
-        if access_key.trim().is_empty() {
-            return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
-        }
-
-        let query = build_canonical_query(&[("accessKey", access_key)]);
-        let response = self
-            .send_admin_response("DELETE", REMOVE_USER_PATH, &query, "", None)
-            .await?;
-
-        if response.status().is_success() {
-            return Ok(());
-        }
-
-        let status = response.status();
-        let (body, truncated) = RustfsClientError::limited_response_body(response).await;
-        if status == StatusCode::NOT_FOUND || body_mentions_not_found(&body) {
-            return Ok(());
-        }
-
-        Err(RustfsClientError::unexpected_status_with_limited_body(
-            status, &body, truncated,
-        ))
+        check_tier(&result, &tier.config.name)
     }
 }
 
+fn check_tier(result: &Value, name: &str) -> Result<String, RustfsClientError> {
+    if result["name"] != format!("tiers/{}", uri_encode(name))
+        || result["state"] != "ACTIVE"
+        || result["credentialsConfigured"] != true
+    {
+        return Err(Invalid);
+    }
+    Ok(field(result, "credentialEtag")?.to_owned())
+}
+
+fn tier_credentials(access: &str, secret: &str) -> Result<Value, RustfsClientError> {
+    if access.trim().is_empty() {
+        return Err(RustfsClientError::InvalidCredentialValue { key: "accesskey" });
+    }
+    if secret.is_empty() {
+        return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
+    }
+    Ok(json!({"accessKey":access,"secretKey":secret}))
+}
+
+fn parse_tier(row: &Value) -> Result<RustfsTier, RustfsClientError> {
+    let optional = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    Ok(RustfsTier {
+        config: RustfsTierConfig {
+            tier_type: field(row, "provider")?.to_lowercase(),
+            name: field(row, "name")?.to_owned(),
+            endpoint: optional("endpoint"),
+            bucket: optional("bucket"),
+            prefix: optional("prefix"),
+            region: optional("region"),
+        },
+        etag: field(row, "etag").ok().map(str::to_owned),
+        credential_etag: field(row, "credentialEtag").ok().map(str::to_owned),
+    })
+}
+
 #[cfg(test)]
-mod parse_tests {
-    use super::parse_user_info_policy_names;
-    use serde_json::json;
+mod tests {
+    use super::*;
 
     #[test]
-    fn parses_comma_separated_policy_name() {
-        let body = json!({"policyName":"cosi-mlflow,cosi-grant-ba-1"});
-        assert_eq!(
-            parse_user_info_policy_names(&body),
-            vec!["cosi-mlflow".to_string(), "cosi-grant-ba-1".to_string()]
-        );
-    }
-
-    #[test]
-    fn parses_policy_name_array_and_snake_case() {
-        let body = json!({"policy_name":["a","b"]});
-        assert_eq!(
-            parse_user_info_policy_names(&body),
-            vec!["a".to_string(), "b".to_string()]
-        );
-    }
-
-    #[test]
-    fn missing_policy_field_yields_empty() {
-        assert!(parse_user_info_policy_names(&json!({"status":"enabled"})).is_empty());
+    fn tier_readback_discards_credentials_and_requires_an_identified_provider() {
+        let mut value = json!({"name":"COLD","provider":"S3","endpoint":"https://example.org","accessKey":"fixture-access","secretKey":"fixture-secret","credentialEtag":" ","etag":"revision"});
+        let tier = parse_tier(&value).unwrap();
+        assert_eq!(tier.config.tier_type, "s3");
+        assert!(tier.credential_etag.is_none());
+        assert!(!format!("{tier:?}").contains("fixture-"));
+        value["name"] = json!(" ");
+        assert!(parse_tier(&value).is_err());
+        value["name"] = json!("COLD");
+        value["provider"] = Value::Null;
+        assert!(parse_tier(&value).is_err());
     }
 }

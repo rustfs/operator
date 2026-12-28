@@ -267,12 +267,17 @@ async fn ensure_rustfs_canned_policy(
     tenant: &Tenant,
     kube_client: &kube::Client,
 ) -> Result<()> {
-    let rustfs_port_forward_spec =
-        PortForwardSpec::tenant_io(&config.test_namespace, &config.tenant_name);
+    let rustfs_port_forward_spec = PortForwardSpec {
+        namespace: config.test_namespace.clone(),
+        service: format!("svc/{}-console", config.tenant_name),
+        local_port: 19001,
+        remote_port: 9001,
+    };
     let rustfs_host = rustfs_service_dns(&config.test_namespace, &config.tenant_name);
     let rustfs_url = local_https_base_url(&rustfs_host, &rustfs_port_forward_spec);
-    let mut rustfs_port_forward =
-        PortForwardSpec::start_tenant_io(config).context("start RustFS tenant IO port-forward")?;
+    let mut rustfs_port_forward = rustfs_port_forward_spec
+        .start_with_temp_log(&Kubectl::new(config))
+        .context("start RustFS management port-forward")?;
     let tenant_ca = RustfsAdminClient::load_tenant_tls_ca(kube_client, tenant)
         .await
         .context("load TLS Tenant CA")?
@@ -475,7 +480,7 @@ fn local_https_base_url(host: &str, spec: &PortForwardSpec) -> String {
 }
 
 fn rustfs_service_dns(namespace: &str, tenant_name: &str) -> String {
-    format!("{tenant_name}-io.{namespace}.svc")
+    format!("{tenant_name}-console.{namespace}.svc.cluster.local")
 }
 
 fn operator_sts_service_dns(namespace: &str) -> String {

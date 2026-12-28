@@ -86,14 +86,14 @@ pub enum RotationAction {
     AddUser,
     /// A RustFS user exists but the credential Secret was just (re)created —
     /// the driver no longer knows the password RustFS has, so it must be
-    /// reset atomically (RustFS's `add-user` is an upsert).
+    /// reset with the observed user revision.
     RotatePassword,
     /// A RustFS user exists and the credential Secret's password is the one
     /// already known to be in effect — only (re)attach policies.
     AttachPoliciesOnly,
 }
 
-/// Decide whether `add_user` must be (re)issued. Pure so it can be
+/// Choose between creation, conditional reset and policy attachment. Pure so it can be
 /// exhaustively table-tested without a live RustFS/kube client.
 pub fn resolve_password_rotation(
     user_exists: bool,
@@ -252,9 +252,18 @@ pub async fn grant_bucket_access(
     );
 
     match resolve_password_rotation(user_info.is_some(), creds.freshly_created) {
-        RotationAction::AddUser | RotationAction::RotatePassword => {
+        RotationAction::AddUser => {
             client
                 .add_user(&creds.access_key, &creds.secret_key)
+                .await
+                .map_err(admin_err)?;
+        }
+        RotationAction::RotatePassword => {
+            let current = user_info
+                .as_ref()
+                .ok_or_else(|| admin_err(rustfs_admin::RustfsClientError::ParseResponseFailed))?;
+            client
+                .reset_user_secret(&creds.access_key, &creds.secret_key, current)
                 .await
                 .map_err(admin_err)?;
         }

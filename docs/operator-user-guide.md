@@ -1617,7 +1617,7 @@ sidecar; `Secrets`/`ConfigMaps` for the driver's credential and ownership record
    an admin credentials Secret. For a Tenant with split listeners, add the exact S3 `endpoint`
    as a key in `cosiDriver.managementEndpoints` and set its `endpoint` to the management origin.
    The optional `caConfigMap` object with `namespace` and `name` selects a private management CA
-   independently of the data CA. Unmapped backends continue to use their class endpoint for IAM.
+   independently of the data CA. IAM grant and revoke require this mapping. Bucket operations use the class endpoint.
    If clients use another S3 endpoint,
    such as a public HTTPS ingress that blocks the admin API, set `publicEndpoint` on the
    `BucketAccessClass`: it is written into the credentials instead of `endpoint`. Then create a `BucketClaim` and a `BucketAccess` referencing it,

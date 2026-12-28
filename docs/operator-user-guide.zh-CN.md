@@ -1470,7 +1470,7 @@ Kubernetes API 权限（sidecar 需要 `objectstorage.k8s.io` 相关资源；驱
    认证方式）的 `BucketClass` 和 `BucketAccessClass`，将 `endpoint`、`objectStoreUserSecretName`、
    `objectStoreUserSecretNamespace` 指向某个 Tenant 的 S3 端点及其管理员凭据 Secret。启用独立管理监听时，在
    `cosiDriver.managementEndpoints` 中使用 Class 的完整 S3 `endpoint` 作为键，并将条目中的 `endpoint` 设为管理地址。
-   可选的 `caConfigMap` 对象以 `namespace` 和 `name` 指定管理端私有 CA。未配置映射的后端仍通过 Class 地址调用 IAM。
+   可选的 `caConfigMap` 对象以 `namespace` 和 `name` 指定管理端私有 CA。授予和撤销 IAM 权限都需要此映射。桶操作仍使用 Class 地址。
    若客户端使用其他 S3 端点
    （例如屏蔽管理 API 的公网 HTTPS ingress），可在 `BucketAccessClass` 上设置 `publicEndpoint`，
    它将代替 `endpoint` 写入凭据。然后创建引用它们的
