@@ -348,8 +348,34 @@ async fn reconcile_single_pool_lifecycle(
                 );
             }
         };
+    // Bind the original workload before the first command. A same-name replacement
+    // can have the same owner and endpoint set while referring to a different pool.
+    let workload_name = format!("{}-{}", tenant.name(), pool.name);
+    let statefulset = match ctx.get::<StatefulSet>(&workload_name, namespace).await {
+        Ok(ss) => ss,
+        Err(_) => {
+            return retriable_decision(
+                request,
+                existing.as_ref(),
+                "StatefulSetInspectFailed",
+                "failed to inspect the pool StatefulSet before decommission",
+            );
+        }
+    };
+    let Some(uid) = statefulset.metadata.uid.as_deref().filter(|uid| {
+        !uid.is_empty()
+            && statefulset.metadata.deletion_timestamp.is_none()
+            && super::statefulset_owned_by_tenant(&statefulset, tenant)
+    }) else {
+        return retriable_decision(
+            request,
+            existing.as_ref(),
+            "StatefulSetIdentityMismatch",
+            "decommission requires a live StatefulSet owned by this Tenant",
+        );
+    };
     let decision =
-        reconcile_pool_operation(&client, matched_pool, request, existing.as_ref()).await;
+        reconcile_pool_operation(&client, matched_pool, request, existing.as_ref(), uid).await;
     match decision {
         PoolLifecycleDecision {
             state: PoolLifecycleState::Decommissioned,
@@ -367,6 +393,7 @@ async fn reconcile_pool_operation(
     matched_pool: MatchedRustfsPool,
     request: &DecommissionRequest,
     existing: Option<&PoolDecommissionStatus>,
+    stateful_set_uid: &str,
 ) -> PoolLifecycleDecision {
     let pool_id = matched_pool.item.id.to_string();
     let observed = match client.pool_status(&matched_pool.item).await {
@@ -397,11 +424,12 @@ async fn reconcile_pool_operation(
             request,
             existing,
             "RustfsPoolIdentityMismatch",
-            "RustFS pool, topology or decommission run changed; refusing to retarget the request",
+            "Refusing to retarget after a change of RustFS caller, StatefulSet, pool, topology or run",
         )
     };
     if let Some(binding) = previous {
         if binding.caller_hash != client.operation_caller_hash()
+            || binding.stateful_set_uid.as_deref() != Some(stateful_set_uid)
             || !binding_matches_pool(binding, &observed)
             || existing.is_some_and(|old| {
                 old.rustfs_pool_id != status.rustfs_pool_id
@@ -445,7 +473,7 @@ async fn reconcile_pool_operation(
             snapshot_etag: observed.snapshot_etag.clone(),
             run_name: None,
             control_etag: None,
-            stateful_set_uid: None,
+            stateful_set_uid: Some(stateful_set_uid.to_owned()),
         };
         match request.action {
             DecommissionAction::Start => {
@@ -1000,19 +1028,20 @@ async fn cleanup_decommissioned_pool(
                     "refusing to delete a StatefulSet that does not retain its PVCs",
                 );
             }
-            let Some(binding) = status.binding.as_mut().filter(|b| {
+            if !status.binding.as_ref().is_some_and(|b| {
                 b.run_name.is_some()
+                    && b.stateful_set_uid.as_ref() == Some(uid)
                     && status.completed_etag.is_some()
                     && wire_request_id(b).is_some()
-            }) else {
+            }) {
                 return cleanup_retriable_decision(
                     status,
                     "RustfsPoolIdentityMissing",
-                    "decommission run identity is required for StatefulSet deletion",
+                    "original StatefulSet and decommission run identity are required for deletion",
                 );
-            };
-            if binding.stateful_set_uid.is_none() {
-                binding.stateful_set_uid = Some(uid.clone());
+            }
+            if status.cleanup.is_none() {
+                // Persist the terminal run revision before authorizing DELETE.
                 set_cleanup_status(&mut status, PoolDecommissionCleanupState::Pending);
                 return operation_decision(status);
             }
@@ -1874,7 +1903,8 @@ mod tests {
         let start = start_request("pool-a");
         let run = async |request: &DecommissionRequest,
                          previous: Option<&PoolDecommissionStatus>| {
-            reconcile_pool_operation(&client, matched_pool(), request, previous).await
+            reconcile_pool_operation(&client, matched_pool(), request, previous, "preserved-uid")
+                .await
         };
 
         let unavailable = run(&start, None).await;
@@ -1898,6 +1928,7 @@ mod tests {
         );
         assert_eq!(binding.pool_name, "pools/one");
         assert_eq!(binding.snapshot_etag, "snapshot");
+        assert_eq!(binding.stateful_set_uid.as_deref(), Some("preserved-uid"));
         assert_eq!(prepared.request_id.as_ref(), Some(&start.request_id));
         let mut legacy = prepared.clone();
         legacy.binding = None;
@@ -1923,13 +1954,14 @@ mod tests {
             assert_eq!(requests.try_recv().unwrap(), status);
             assert!(requests.try_recv().is_err());
         }
-        for field in ["pool", "revision", "caller", "id"] {
+        for field in ["pool", "revision", "caller", "uid", "id"] {
             let mut stale = prepared.clone();
             let b = stale.binding.as_mut().unwrap();
             match field {
                 "pool" => b.pool_name = "pools/replaced".into(),
                 "revision" => b.snapshot_etag = "topology-changed".into(),
                 "caller" => b.caller_hash = "changed".into(),
+                "uid" => b.stateful_set_uid = Some("replaced".into()),
                 _ => b.wire_request_id = "invalid".into(),
             }
             let refused = run(&start, Some(&stale)).await.decommission.unwrap();
@@ -2032,6 +2064,7 @@ mod tests {
         assert!(requests.try_recv().is_err());
         let cancel_binding = cancel_prepared.binding.as_ref().unwrap();
         assert_ne!(cancel_binding.wire_request_id, binding.wire_request_id);
+        assert_eq!(cancel_binding.stateful_set_uid, binding.stateful_set_uid);
         let cancel_path = "/rustfs/admin/v5/decommissions/current:cancel";
         *reject.lock().unwrap() = Some(StatusCode::TOO_EARLY);
         let early = run(&cancel, Some(&cancel_prepared)).await;
@@ -2101,7 +2134,15 @@ mod tests {
         assert!(requests.try_recv().is_err());
         assert_eq!(recorded.phase, Some(PoolDecommissionPhase::Complete));
         recorded.endpoint_set_hash = Some(hash.clone());
-        recorded.binding.as_mut().unwrap().stateful_set_uid = Some("preserved-uid".into());
+        assert_eq!(
+            recorded
+                .binding
+                .as_ref()
+                .unwrap()
+                .stateful_set_uid
+                .as_deref(),
+            Some("preserved-uid")
+        );
         for (name, etag) in [
             ("decommissions/replacement", "terminal"),
             ("decommissions/current", "changed"),
@@ -2248,6 +2289,14 @@ mod tests {
             control_etag: None,
             stateful_set_uid: None,
         });
+        // A replacement could have been created while the original pool was draining.
+        // Never adopt the first UID we see after completion.
+        let missing_uid = cleanup(status.clone()).await.decommission.unwrap();
+        assert_eq!(calls.try_recv().unwrap(), Method::GET);
+        assert!(missing_uid.last_error.is_some());
+        assert!(missing_uid.binding.unwrap().stateful_set_uid.is_none());
+        assert!(calls.try_recv().is_err());
+        status.binding.as_mut().unwrap().stateful_set_uid = Some("observed".into());
         let prepared = cleanup(status).await.decommission.unwrap();
         assert_eq!(calls.try_recv().unwrap(), Method::GET);
         assert!(calls.try_recv().is_err());
