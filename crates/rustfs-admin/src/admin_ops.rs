@@ -37,6 +37,13 @@ pub(super) fn member<'a>(name: &'a str, prefix: &str) -> Result<&'a str, RustfsC
         .ok_or(Invalid)
 }
 
+pub(super) fn validate_request_id(id: Uuid) -> Result<(), RustfsClientError> {
+    if id.get_version_num() != 4 || id.get_variant() != uuid::Variant::RFC4122 {
+        return Err(Invalid);
+    }
+    Ok(())
+}
+
 fn valid_id(id: &str) -> bool {
     !id.trim().is_empty()
         && !matches!(id, "." | "..")
@@ -59,6 +66,19 @@ fn policy_path(id: &str) -> Result<String, RustfsClientError> {
 }
 
 impl RustfsAdminClient {
+    /// The tenant uses static root credentials without a parent or session.
+    /// Match the V5 receipt namespace across secret rotations.
+    pub fn operation_caller_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"rustfs.admin.v5.operation.caller.v1\0");
+        for field in [self.access_key.as_str(), "", ""] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        hex::encode(digest.finalize())
+    }
+
     pub(super) async fn admin_json(
         &self,
         method: &str,
@@ -221,6 +241,19 @@ impl RustfsAdminClient {
     }
 
     pub async fn add_user(&self, id: &str, secret: &str) -> Result<(), RustfsClientError> {
+        self.create_user_with_id(id, secret, Uuid::new_v4())
+            .await
+            .map(drop)
+    }
+
+    /// Return the revision of the created principal, including on receipt replay.
+    pub async fn create_user_with_id(
+        &self,
+        id: &str,
+        secret: &str,
+        request_id: Uuid,
+    ) -> Result<String, RustfsClientError> {
+        validate_request_id(request_id)?;
         user_path(id)?;
         if secret.is_empty() {
             return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
@@ -229,14 +262,14 @@ impl RustfsAdminClient {
             .admin_json(
                 "POST",
                 "users",
-                &[("userId", id), ("requestId", &Uuid::new_v4().to_string())],
+                &[("userId", id), ("requestId", &request_id.to_string())],
                 Some(json!({"secretKey":secret})),
             )
             .await?;
         if user["name"] != format!("users/{id}") || user["accessKey"] != id {
             return Err(Invalid);
         }
-        Ok(())
+        Ok(field(&user, "etag")?.to_owned())
     }
 
     pub async fn reset_user_secret(
@@ -245,20 +278,37 @@ impl RustfsAdminClient {
         secret: &str,
         observed: &RustfsUserInfo,
     ) -> Result<(), RustfsClientError> {
+        let etag = observed.etag.as_deref().ok_or(Invalid)?;
+        self.reset_user_secret_with_id(id, secret, etag, Uuid::new_v4())
+            .await
+            .map(drop)
+    }
+
+    /// A lost reset response must be recovered with its original precondition.
+    pub async fn reset_user_secret_with_id(
+        &self,
+        id: &str,
+        secret: &str,
+        etag: &str,
+        request_id: Uuid,
+    ) -> Result<String, RustfsClientError> {
+        validate_request_id(request_id)?;
         if secret.is_empty() {
             return Err(RustfsClientError::EmptyCredentialValue { key: "secretkey" });
         }
-        let etag = observed.etag.as_deref().ok_or(Invalid)?;
+        if etag.is_empty() {
+            return Err(Invalid);
+        }
         let receipt = self
             .admin_json(
                 "POST",
                 &format!("{}:resetSecret", user_path(id)?),
                 &[],
-                Some(json!({"newSecretKey":secret,"etag":etag})),
+                Some(json!({"newSecretKey":secret,"etag":etag,"requestId":request_id.to_string()})),
             )
             .await?;
         receipt["sessionsRevoked"].as_bool().ok_or(Invalid)?;
-        Ok(())
+        Ok(field(&receipt, "etag")?.to_owned())
     }
 
     pub async fn set_user_policy(
@@ -275,7 +325,33 @@ impl RustfsAdminClient {
         {
             return Ok(());
         }
-        let etag = prior.access_etag.ok_or(Invalid)?;
+        self.set_user_access_with_id(
+            id,
+            policies,
+            prior.etag.as_deref().ok_or(Invalid)?,
+            prior.access_etag.as_deref().ok_or(Invalid)?,
+            Uuid::new_v4(),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Replace direct policies for the exact principal and access revision.
+    pub async fn set_user_access_with_id(
+        &self,
+        id: &str,
+        policies: &[String],
+        user_etag: &str,
+        access_etag: &str,
+        request_id: Uuid,
+    ) -> Result<String, RustfsClientError> {
+        validate_request_id(request_id)?;
+        if policies.iter().any(|p| !valid_id(p)) {
+            return Err(RustfsClientError::InvalidPolicyName);
+        }
+        if user_etag.is_empty() || access_etag.is_empty() {
+            return Err(Invalid);
+        }
         let refs = policies
             .iter()
             .map(|id| format!("policies/{id}"))
@@ -285,13 +361,18 @@ impl RustfsAdminClient {
                 "POST",
                 &format!("{}:setAccess", user_path(id)?),
                 &[],
-                Some(json!({"etag":etag,"policies":refs,"requestId":Uuid::new_v4().to_string()})),
+                Some(
+                    json!({"etag":access_etag,"policies":refs,"requestId":request_id.to_string()}),
+                ),
             )
             .await?;
-        if response["name"] != format!("users/{id}") || response["accessKey"] != id {
+        if response["name"] != format!("users/{id}")
+            || response["accessKey"] != id
+            || response["etag"] != user_etag
+        {
             return Err(Invalid);
         }
-        Ok(())
+        Ok(field(&response, "accessEtag")?.to_owned())
     }
 
     /// COSI owns a dedicated user. Only a V5 not-found receipt proves absence,
@@ -340,6 +421,31 @@ impl RustfsAdminClient {
         user_etag: &str,
         access_etag: &str,
     ) -> Result<(), RustfsClientError> {
+        self.revoke_grant_with_ids(
+            id,
+            policy,
+            user_etag,
+            access_etag,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .await
+    }
+
+    pub async fn revoke_grant_with_ids(
+        &self,
+        id: &str,
+        policy: &str,
+        user_etag: &str,
+        access_etag: &str,
+        detach_id: Uuid,
+        delete_id: Uuid,
+    ) -> Result<(), RustfsClientError> {
+        validate_request_id(detach_id)?;
+        validate_request_id(delete_id)?;
+        if detach_id == delete_id {
+            return Err(Invalid);
+        }
         let Some(mut user) = self.grant_user(id).await? else {
             return Ok(());
         };
@@ -350,26 +456,20 @@ impl RustfsAdminClient {
             if user.policy_names != [policy] || user.access_etag.as_deref() != Some(access_etag) {
                 return Err(Invalid);
             }
-            let reply=self.admin_json("POST",&format!("{}:setAccess", user_path(id)?),&[],
-                Some(json!({"etag":access_etag, "policies":[],"requestId":Uuid::new_v4().to_string()}))).await?;
-            if reply["name"] != format!("users/{id}")
-                || reply["accessKey"] != id
-                || reply["etag"] != user_etag
-            {
-                return Err(Invalid);
-            }
-            let next = field(&reply, "accessEtag")?;
+            let next = self
+                .set_user_access_with_id(id, &[], user_etag, access_etag, detach_id)
+                .await?;
             user = self.grant_user(id).await?.ok_or(Invalid)?;
             if user.etag.as_deref() != Some(user_etag)
                 || !user.policy_names.is_empty()
-                || user.access_etag.as_deref() != Some(next)
+                || user.access_etag.as_deref() != Some(&next)
             {
                 return Err(Invalid);
             }
         }
         let query = build_canonical_query(&[
             ("etag", user.etag.as_deref().ok_or(Invalid)?),
-            ("requestId", &Uuid::new_v4().to_string()),
+            ("requestId", &delete_id.to_string()),
         ]);
         let response = self
             .send_admin_response(

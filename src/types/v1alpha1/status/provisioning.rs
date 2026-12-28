@@ -80,6 +80,31 @@ pub enum ProvisioningUserOwnershipState {
     Managed,
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, JsonSchema, ToSchema, PartialEq, Eq)]
+pub enum ProvisioningUserAction {
+    Create,
+    ResetSecret,
+    SetAccess,
+}
+
+/// The original Admin V5 request and its conditions survive a lost reply.
+/// The referenced Secret version identifies credential changes without storing a password digest.
+#[derive(Deserialize, Serialize, Clone, Debug, JsonSchema, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisioningUserChange {
+    pub action: ProvisioningUserAction,
+    pub request_id: String,
+    pub caller_hash: String,
+    pub secret_name: String,
+    pub secret_resource_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<String>,
+}
+
 /// Durable proof that the operator claimed a RustFS user identity before mutating it.
 #[derive(Deserialize, Serialize, Clone, Debug, JsonSchema, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +113,8 @@ pub struct ProvisioningUserOwnershipStatus {
     pub tenant_uid: String,
     pub user_name: String,
     pub access_key_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<ProvisioningUserChange>,
 }
 
 /// User-specific provisioning status. The flattened item preserves the existing status wire

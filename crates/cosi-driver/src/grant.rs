@@ -20,11 +20,14 @@ use kube::Client;
 use rustfs_admin::RustfsAdminClient;
 use snafu::Snafu;
 use tracing::info;
+use uuid::Uuid;
 
 use crate::credentials::{
     CredentialStoreError, access_key_hash, credential_secret_name, load_or_create_credentials,
 };
-use crate::ownership::{Binding, ClaimState, OwnershipError, OwnershipStore};
+use crate::ownership::{
+    AccessCondition, Binding, ClaimState, GrantChange, OwnershipError, OwnershipStore,
+};
 use crate::parameters::{self, BackendParameters, bucket_policy_document_for, grant_policy_name};
 
 #[derive(Debug, Snafu)]
@@ -95,11 +98,8 @@ pub enum RotationAction {
 
 /// Choose between creation, conditional reset and policy attachment. Pure so it can be
 /// exhaustively table-tested without a live RustFS/kube client.
-pub fn resolve_password_rotation(
-    user_exists: bool,
-    freshly_created_secret: bool,
-) -> RotationAction {
-    match (user_exists, freshly_created_secret) {
+pub fn resolve_password_rotation(user_exists: bool, credential_changed: bool) -> RotationAction {
+    match (user_exists, credential_changed) {
         (false, _) => RotationAction::AddUser,
         (true, true) => RotationAction::RotatePassword,
         (true, false) => RotationAction::AttachPoliciesOnly,
@@ -163,9 +163,8 @@ pub fn should_write_canned_policy(external_policy: bool) -> bool {
     !external_policy
 }
 
-async fn attach_policies(
+async fn ensure_policy(
     client: &RustfsAdminClient,
-    access_key: &str,
     grant_name: &str,
     params: &BackendParameters,
     policy_buckets: &[String],
@@ -194,10 +193,6 @@ async fn attach_policies(
             .map_err(admin_err)?;
     }
 
-    client
-        .set_user_policy(access_key, &[policy_name])
-        .await
-        .map_err(admin_err)?;
     Ok(())
 }
 
@@ -225,29 +220,30 @@ pub async fn grant_bucket_access(
     let cred_name = credential_secret_name(grant_name);
     let store = OwnershipStore::new(kube.clone(), namespace.clone());
 
-    let (claim, freshly_claimed) = store
+    let mut claim = store
         .claim_account(&backend_id, grant_name, &access_key, &ak_hash, &cred_name)
         .await?;
-
+    let invalid = || admin_err(rustfs_admin::RustfsClientError::ParseResponseFailed);
     let user_info = client.grant_user(&access_key).await.map_err(admin_err)?;
     let (policy, _) = resolve_policy_name(params, grant_name);
-    if let Some(binding) = claim.binding.as_ref()
-        && (binding.policy != policy
-            || !user_info.as_ref().is_some_and(|user| {
-                user.etag.as_ref() == Some(&binding.user_etag)
-                    && user.access_etag.as_ref() == Some(&binding.access_etag)
-                    && user.policy_names == [policy.as_str()]
-            }))
-    {
-        return Err(admin_err(
-            rustfs_admin::RustfsClientError::ParseResponseFailed,
-        ));
+    let caller_hash = client.operation_caller_hash();
+    if claim.access_key_hash != ak_hash || claim.cred_secret_name != cred_name {
+        return Err(invalid());
     }
-    if freshly_claimed && user_info.is_some() {
-        // Nobody (including this driver, on a previous attempt) had ever
-        // claimed this account before now, yet RustFS already has a user
-        // under this access key — it was created outside this driver's
-        // tracking. Refuse to silently take it over.
+    if let Some(binding) = claim.binding.as_ref() {
+        let user = user_info.as_ref().ok_or_else(invalid)?;
+        if binding.policy != policy
+            || binding.caller_hash != caller_hash
+            || user.policy_names != [policy.as_str()]
+            || (claim.pending.is_none()
+                && (user.etag.as_ref() != Some(&binding.user_etag)
+                    || user.access_etag.as_ref() != Some(&binding.access_etag)))
+        {
+            return Err(invalid());
+        }
+    } else if user_info.is_some() && claim.pending.is_none() {
+        // A previous lookup or rejected attempt can leave a claim behind.
+        // Only a persisted create request and its receipt prove ownership.
         return Err(GrantError::OrphanUserConflict {
             account_id: access_key,
             grant_name: grant_name.to_string(),
@@ -255,6 +251,24 @@ pub async fn grant_bucket_access(
     }
 
     let creds = load_or_create_credentials(kube, &namespace, grant_name, &claim.account_id).await?;
+    let action = resolve_password_rotation(
+        claim.binding.is_some(),
+        claim
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.secret_version != creds.resource_version),
+    );
+    if claim.pending.is_none() && action != RotationAction::AttachPoliciesOnly {
+        let pending = GrantChange {
+            policy: policy.clone(),
+            caller_hash: caller_hash.clone(),
+            secret_version: creds.resource_version.clone(),
+            credential_id: Uuid::new_v4(),
+            access_id: Uuid::new_v4(),
+            access: None,
+        };
+        claim = store.save_pending(&claim, pending).await?;
+    }
 
     info!(
         grant = %grant_name,
@@ -264,52 +278,120 @@ pub async fn grant_bucket_access(
         "granting bucket access"
     );
 
-    match resolve_password_rotation(user_info.is_some(), creds.freshly_created) {
-        RotationAction::AddUser => {
-            client
-                .add_user(&creds.access_key, &creds.secret_key)
-                .await
-                .map_err(admin_err)?;
+    let mut pending = claim.pending.clone();
+    let principal = if let Some(change) = &pending {
+        if change.caller_hash != caller_hash
+            || change.secret_version != creds.resource_version
+            || change.policy != policy
+        {
+            return Err(invalid());
         }
-        RotationAction::RotatePassword => {
-            let current = user_info
-                .as_ref()
-                .ok_or_else(|| admin_err(rustfs_admin::RustfsClientError::ParseResponseFailed))?;
+        if let Some(access) = &change.access {
+            access.user_etag.clone()
+        } else if let Some(binding) = &claim.binding {
             client
-                .reset_user_secret(&creds.access_key, &creds.secret_key, current)
+                .reset_user_secret_with_id(
+                    &access_key,
+                    &creds.secret_key,
+                    &binding.user_etag,
+                    change.credential_id,
+                )
                 .await
-                .map_err(admin_err)?;
+                .map_err(admin_err)?
+        } else {
+            client
+                .create_user_with_id(&access_key, &creds.secret_key, change.credential_id)
+                .await
+                .map_err(admin_err)?
         }
-        RotationAction::AttachPoliciesOnly => {}
-    }
-    attach_policies(
-        client,
-        &creds.access_key,
-        grant_name,
-        params,
-        &policy_buckets,
-    )
-    .await?;
-
-    let invalid = || admin_err(rustfs_admin::RustfsClientError::ParseResponseFailed);
-    let user = client
-        .grant_user(&claim.account_id)
+    } else {
+        claim
+            .binding
+            .as_ref()
+            .ok_or_else(invalid)?
+            .user_etag
+            .clone()
+    };
+    let current = client
+        .grant_user(&access_key)
         .await
         .map_err(admin_err)?
         .ok_or_else(invalid)?;
-    if user.policy_names != [policy.as_str()] {
+    if current.etag.as_ref() != Some(&principal) {
         return Err(invalid());
     }
-    store
-        .mark_ready(
-            &claim,
-            Binding {
-                policy,
-                user_etag: user.etag.ok_or_else(invalid)?,
-                access_etag: user.access_etag.ok_or_else(invalid)?,
-            },
-        )
-        .await?;
+    let current_access = current.access_etag.ok_or_else(invalid)?;
+    if let Some(change) = &mut pending {
+        if let Some(condition) = &change.access {
+            if condition.user_etag != principal
+                || (current.policy_names.is_empty() && condition.access_etag != current_access)
+                || (!current.policy_names.is_empty() && current.policy_names != [policy.as_str()])
+            {
+                return Err(invalid());
+            }
+        } else if claim.binding.is_some() {
+            if current.policy_names != [policy.as_str()] {
+                return Err(invalid());
+            }
+        } else {
+            if !current.policy_names.is_empty() {
+                return Err(invalid());
+            }
+            change.access = Some(AccessCondition {
+                user_etag: principal.clone(),
+                access_etag: current_access.clone(),
+            });
+            claim = store.save_pending(&claim, change.clone()).await?;
+        }
+    } else {
+        let binding = claim.binding.as_ref().ok_or_else(invalid)?;
+        if current_access != binding.access_etag || current.policy_names != [policy.as_str()] {
+            return Err(invalid());
+        }
+    }
+    ensure_policy(client, grant_name, params, &policy_buckets).await?;
+    let expected_access = if let Some(change) = &pending
+        && let Some(condition) = &change.access
+    {
+        client
+            .set_user_access_with_id(
+                &access_key,
+                std::slice::from_ref(&policy),
+                &principal,
+                &condition.access_etag,
+                change.access_id,
+            )
+            .await
+            .map_err(admin_err)?
+    } else {
+        current_access
+    };
+
+    let user = client
+        .grant_user(&access_key)
+        .await
+        .map_err(admin_err)?
+        .ok_or_else(invalid)?;
+    if user.policy_names != [policy.as_str()]
+        || user.etag.as_ref() != Some(&principal)
+        || user.access_etag.as_ref() != Some(&expected_access)
+    {
+        return Err(invalid());
+    }
+    let binding = if claim.pending.is_some() {
+        Binding {
+            policy,
+            user_etag: principal,
+            access_etag: expected_access,
+            secret_version: creds.resource_version.clone(),
+            caller_hash,
+            detach_id: Uuid::new_v4(),
+            delete_id: Uuid::new_v4(),
+        }
+    } else {
+        claim.binding.clone().ok_or_else(invalid)?
+    };
+    store.mark_ready(&claim, binding).await?;
 
     Ok(GrantResult {
         account_id: creds.access_key.clone(),
@@ -360,6 +442,9 @@ pub async fn revoke_bucket_access(
         return Ok(());
     }
     let binding = claim.binding.clone().ok_or_else(invalid)?;
+    if claim.pending.is_some() || binding.caller_hash != client.operation_caller_hash() {
+        return Err(invalid().into());
+    }
     let claim = match claim.state {
         ClaimState::Ready => {
             let user = client
@@ -379,11 +464,13 @@ pub async fn revoke_bucket_access(
         _ => return Err(invalid().into()),
     };
     client
-        .revoke_grant(
+        .revoke_grant_with_ids(
             account_id,
             &binding.policy,
             &binding.user_etag,
             &binding.access_etag,
+            binding.detach_id,
+            binding.delete_id,
         )
         .await
         .map_err(admin_err)?;

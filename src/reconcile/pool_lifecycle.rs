@@ -401,7 +401,7 @@ async fn reconcile_pool_operation(
         )
     };
     if let Some(binding) = previous {
-        if binding.caller_hash != client.pool_caller_hash()
+        if binding.caller_hash != client.operation_caller_hash()
             || !binding_matches_pool(binding, &observed)
             || existing.is_some_and(|old| {
                 old.rustfs_pool_id != status.rustfs_pool_id
@@ -440,7 +440,7 @@ async fn reconcile_pool_operation(
         let mut binding = PoolDecommissionBinding {
             action: request.action.clone(),
             wire_request_id: uuid::Uuid::new_v4().to_string(),
-            caller_hash: client.pool_caller_hash(),
+            caller_hash: client.operation_caller_hash(),
             pool_name: observed.name.clone(),
             snapshot_etag: observed.snapshot_etag.clone(),
             run_name: None,
@@ -560,13 +560,7 @@ async fn reconcile_pool_operation(
 }
 
 fn wire_request_id(binding: &PoolDecommissionBinding) -> Option<uuid::Uuid> {
-    uuid::Uuid::try_parse(&binding.wire_request_id)
-        .ok()
-        .filter(|id| {
-            id.get_version_num() == 4
-                && id.get_variant() == uuid::Variant::RFC4122
-                && id.to_string() == binding.wire_request_id
-        })
+    super::operation_request_id(&binding.wire_request_id)
 }
 
 fn binding_matches_pool(binding: &PoolDecommissionBinding, pool: &RustfsPoolListItem) -> bool {
@@ -826,7 +820,7 @@ async fn verify_decommissioned_pool_for_cleanup(
     };
 
     if !existing.binding.as_ref().is_some_and(|binding| {
-        binding.caller_hash == client.pool_caller_hash() && bound_run(binding, &rustfs_status)
+        binding.caller_hash == client.operation_caller_hash() && bound_run(binding, &rustfs_status)
     }) || existing.request_id.as_deref().is_none_or(str::is_empty)
         || existing.completed_etag.as_ref()
             != rustfs_status.decommission.as_ref().map(|run| &run.etag)
@@ -1689,9 +1683,15 @@ mod tests {
             pool_management_origin(&tenant, &test_pool("other.pool"), "cluster.local").is_err()
         );
         let client = |user, key| RustfsAdminClient::new_with_base_url("https://fixture", user, key);
-        let original = client("first", "secret-one").pool_caller_hash();
-        assert_eq!(original, client("first", "secret-two").pool_caller_hash());
-        assert_ne!(original, client("second", "secret-one").pool_caller_hash());
+        let original = client("first", "secret-one").operation_caller_hash();
+        assert_eq!(
+            original,
+            client("first", "secret-two").operation_caller_hash()
+        );
+        assert_ne!(
+            original,
+            client("second", "secret-one").operation_caller_hash()
+        );
     }
 
     #[tokio::test]
