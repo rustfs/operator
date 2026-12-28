@@ -63,7 +63,9 @@ fn kube_fixture(access_params: &HashMap<String, String>) -> Client {
             "driverName": DRIVER_NAME, "parameters": access_params,
         })),
     ]);
+    let versions = std::sync::atomic::AtomicU64::new(1);
     let service = tower::service_fn(move |request: http::Request<KubeBody>| {
+        let version = versions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let objects = objects.clone();
         async move {
             let (parts, body) = request.into_parts();
@@ -71,7 +73,7 @@ fn kube_fixture(access_params: &HashMap<String, String>) -> Client {
             let value = if matches!(parts.method, Method::POST | Method::PUT) {
                 let mut value: Value =
                     serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
-                value["metadata"]["resourceVersion"] = json!("1");
+                value["metadata"]["resourceVersion"] = json!(version.to_string());
                 let key = if parts.method == Method::POST {
                     format!("{path}/{}", value["metadata"]["name"].as_str().unwrap())
                 } else {
@@ -308,21 +310,21 @@ async fn routes_cosi_operations_after_management_cutover() {
         &[
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/users"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/policies"),
-            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/users/ba-legacy:setAccess"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/policies"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
-            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::POST, "/rustfs/admin/v5/users"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-new"),
             (Method::POST, "/rustfs/admin/v5/policies"),
-            (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::POST, "/rustfs/admin/v5/users/ba-new:setAccess"),
             (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
@@ -422,4 +424,145 @@ async fn revoke_rejects_changed_grants_hidden_sections_and_unconfirmed_deletes()
     assert!(queue.lock().unwrap().is_empty());
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn grant_recovery_reuses_the_same_request_and_credential_revision() {
+    exercise_grant_recovery(false).await;
+}
+
+#[tokio::test]
+async fn committed_grant_replays_receipts_and_observes_completed_revoke_steps() {
+    exercise_grant_recovery(true).await;
+}
+
+async fn exercise_grant_recovery(commit_before_disconnect: bool) {
+    use k8s_openapi::api::core::v1::Secret;
+    use kube::{Api, api::DeleteParams};
+    use rustfs_admin::RustfsAdminClient;
+    #[derive(Default)]
+    struct State {
+        user: Option<Value>,
+        writes: HashMap<&'static str, Vec<(String, String)>>,
+        receipts: HashMap<String, Value>,
+    }
+    let state = Arc::new(Mutex::new(State::default()));
+    let shared = state.clone();
+    let app = Router::new().fallback(move |method: Method, uri: Uri, body: axum::body::Bytes| {
+        let shared = shared.clone();
+        async move {
+            let mut state = shared.lock().unwrap();
+            let path = uri.path();
+            if path.ends_with("/policies/readonly") {
+                return (StatusCode::OK, axum::Json(json!({"name":"policies/readonly","document":{}})));
+            }
+            if method == Method::GET {
+                return match &state.user {
+                    Some(user) => (StatusCode::OK, axum::Json(user.clone())),
+                    None => (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"code":404,"status":"NOT_FOUND","details":[{"domain":"admin.rustfs.com","reason":"NOT_FOUND"}]}}))),
+                };
+            }
+            let change = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+            let query = |key: &str| uri.query().unwrap_or_default().split('&')
+                .find_map(|item|item.strip_prefix(key)).unwrap_or_default();
+            let action = if method == Method::DELETE {"delete"}
+                else if path.ends_with("/users") {"create"}
+                else if path.ends_with(":resetSecret") {"reset"}
+                else if change["policies"] == json!([]) {"detach"}
+                else {"attach"};
+            let request_id = change["requestId"].as_str().unwrap_or_else(||query("requestId="));
+            let etag = change["etag"].as_str().unwrap_or_else(||query("etag="));
+            let writes = state.writes.entry(action).or_default();
+            writes.push((request_id.to_string(),etag.to_string()));
+            if !commit_before_disconnect && writes.len() == 1 {
+                return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})));
+            }
+            if let Some(receipt) = state.receipts.get(request_id) {
+                return (StatusCode::OK, axum::Json(receipt.clone()));
+            }
+            let reply = match action {
+                "create" => {
+                    let user = json!({"name":"users/ba-retry","accessKey":"ba-retry","etag":"created","accessEtag":"initial","policies":[],"policyStatus":{"state":"AVAILABLE"},"groupStatus":{"state":"AVAILABLE"},"groupNames":[],"keyStatus":{"state":"AVAILABLE"},"serviceAccountCount":"0"});
+                    state.user = Some(user.clone());
+                    user
+                }
+                "reset" => {
+                    assert_eq!(etag,"created");
+                    state.user.as_mut().unwrap()["etag"] = json!("rotated");
+                    state.user.as_mut().unwrap()["accessEtag"] = json!("rotated-access");
+                    json!({"sessionsRevoked":true,"etag":"rotated","propagationState":"NOT_CONFIGURED"})
+                }
+                "attach" | "detach" => {
+                    let user = state.user.as_mut().unwrap();
+                    assert_eq!(etag,user["accessEtag"]);
+                    user["policies"] = change["policies"].clone();
+                    user["accessEtag"] = json!(if action=="attach"{"attached"}else{"detached"});
+                    user.clone()
+                }
+                "delete" => {
+                    assert_eq!(etag,"rotated");
+                    state.user = None;
+                    json!({})
+                }
+                _ => unreachable!(),
+            };
+            if commit_before_disconnect {
+                state.receipts.insert(request_id.to_owned(), reply);
+                return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})));
+            }
+            (StatusCode::OK, axum::Json(reply))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = RustfsAdminClient::new_with_base_url(&origin, "fixture-access", "fixture-secret");
+    let values = HashMap::from([
+        ("endpoint".into(), origin),
+        (
+            "objectStoreUserSecretName".into(),
+            "backend-credentials".into(),
+        ),
+        (
+            "objectStoreUserSecretNamespace".into(),
+            "cosi-system".into(),
+        ),
+        ("policy".into(), "readonly".into()),
+    ]);
+    let kube = kube_fixture(&values);
+    let params = BackendParameters::from_map(&values).unwrap();
+    let grant = || grant::grant_bucket_access(&kube, &client, &params, "ba-retry", "photos");
+    assert!(grant().await.is_err());
+    assert!(grant().await.is_err());
+    let first = grant().await.unwrap();
+    let secrets: Api<Secret> = Api::namespaced(kube.clone(), "cosi-system");
+    secrets
+        .delete("cosi-cred-ba-retry", &DeleteParams::default())
+        .await
+        .unwrap();
+    assert!(grant().await.is_err());
+    let rotated = grant().await.unwrap();
+    assert!(first.secret_key != rotated.secret_key);
+    let revoke = || grant::revoke_bucket_access(&kube, &client, &params, "ba-retry");
+    assert!(revoke().await.is_err());
+    assert!(revoke().await.is_err());
+    revoke().await.unwrap();
+    let observed = state.lock().unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for op in ["create", "attach", "reset", "detach", "delete"] {
+        let calls = &observed.writes[op];
+        if commit_before_disconnect && matches!(op, "detach" | "delete") {
+            assert_eq!(calls.len(), 1, "{op}");
+        } else {
+            assert_eq!(calls.len(), 2, "{op}");
+            assert_eq!(calls[0], calls[1], "{op}");
+        }
+        let id = uuid::Uuid::parse_str(&calls[0].0).unwrap();
+        assert_eq!(id.get_version_num(), 4);
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(id.to_string(), calls[0].0);
+        assert!(ids.insert(&calls[0].0));
+    }
+    assert!(observed.user.is_none());
+    server.abort();
 }

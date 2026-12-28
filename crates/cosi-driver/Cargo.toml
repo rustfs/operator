@@ -25,6 +25,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustfs-admin = { path = "../rustfs-admin" }
+uuid = { version = "1", features = ["v4", "serde"] }
 tokio = { version = "1.49.0", features = ["rt", "rt-multi-thread", "macros", "fs", "signal", "net"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.12"

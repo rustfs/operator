@@ -42,8 +42,9 @@ use crate::types::v1alpha1::provisioning::{
 use crate::types::v1alpha1::status::Reason;
 use crate::types::v1alpha1::status::provisioning::{
     BucketVersioningStatus, ProvisioningBucketStatus, ProvisioningItemState,
-    ProvisioningItemStatus, ProvisioningPhase, ProvisioningStatus, ProvisioningUserOwnershipState,
-    ProvisioningUserOwnershipStatus, ProvisioningUserStatus,
+    ProvisioningItemStatus, ProvisioningPhase, ProvisioningStatus, ProvisioningUserAction,
+    ProvisioningUserChange, ProvisioningUserOwnershipState, ProvisioningUserOwnershipStatus,
+    ProvisioningUserStatus,
 };
 use crate::types::v1alpha1::tenant::Tenant;
 use base64::Engine as _;
@@ -107,6 +108,12 @@ struct ProvisioningRun<'a> {
     status: ProvisioningStatus,
     failures: Vec<(Reason, String)>,
     retry: Option<CheckpointRetry>,
+    checkpoint: Option<UserCheckpoint>,
+}
+
+struct UserCheckpoint {
+    tenant: Tenant,
+    can_finalize: bool,
 }
 
 #[derive(Clone)]
@@ -619,7 +626,7 @@ impl ProvisioningRun<'_> {
 
 pub(super) async fn reconcile_provisioning(
     ctx: &Context,
-    tenant: &Tenant,
+    tenant: &mut Tenant,
     namespace: &str,
 ) -> ProvisioningReconcileResult {
     let previous = tenant
@@ -637,6 +644,7 @@ pub(super) async fn reconcile_provisioning(
         status: ProvisioningStatus::default(),
         failures: Vec::new(),
         retry: None,
+        checkpoint: None,
     };
 
     if !has_active_spec(tenant) {
@@ -710,7 +718,24 @@ pub(super) async fn reconcile_provisioning(
     }
     reconcile_tiers(&mut run, &client).await;
     reconcile_buckets(&mut run, &client).await;
-    run.finish()
+    let checkpoint = run.checkpoint.take();
+    let result = run.finish();
+    if let Some(checkpoint) = checkpoint {
+        if !checkpoint.can_finalize {
+            // Another controller updated Tenant status before our first checkpoint.
+            // Its changes must not be overwritten by the original status builder.
+            return ProvisioningReconcileResult {
+                status: result.status,
+                outcome: ProvisioningOutcome::Retry {
+                    message: "Tenant status changed before the user checkpoint".to_owned(),
+                    retry_after: CHECKPOINT_CONFLICT_RETRY,
+                    persist_status: false,
+                },
+            };
+        }
+        *tenant = checkpoint.tenant;
+    }
+    result
 }
 
 async fn rustfs_admin_client(
@@ -1168,7 +1193,10 @@ async fn reconcile_users(
         let item = match plan {
             UserReconcilePlan::Complete(item) => *item,
             UserReconcilePlan::Prepared(prepared) => {
-                execute_prepared_user(run, client, *prepared).await
+                match execute_prepared_user(run, client, *prepared).await {
+                    Ok(item) => item,
+                    Err(retry) => return Some(retry),
+                }
             }
         };
         run.push_user(item);
@@ -1445,32 +1473,9 @@ async fn prepare_user_reconcile(
         pending_checkpoint.ownership = Some(pending_ownership.clone());
         checkpoint_update = Some(pending_checkpoint);
         ownership = Some(pending_ownership);
-    } else if !exists
-        && ownership.as_ref().is_some_and(|ownership| {
-            ownership.state == ProvisioningUserOwnershipState::PendingCreate
-        })
-    {
-        // Refresh the persisted intent before retrying an external create after a process crash.
-        // This recovery relies on per-Tenant controller serialization; it does not provide
-        // exactly-once delivery across Kubernetes and independent RustFS actors.
-        let pending_checkpoint = run.item(
-            previous.as_ref(),
-            &user.name,
-            ProvisioningItemState::Pending,
-            Reason::ProvisioningPending,
-            "Operator is resuming a pending RustFS user creation",
-        );
-        let mut pending_checkpoint = annotate_user_item(
-            pending_checkpoint,
-            user,
-            previous.as_ref(),
-            Some(credentials),
-        );
-        pending_checkpoint.ownership = ownership.clone();
-        checkpoint_update = Some(pending_checkpoint);
     }
 
-    let Some(ownership) = ownership else {
+    let Some(mut ownership) = ownership else {
         let item = run.item(
             previous.as_ref(),
             &user.name,
@@ -1486,6 +1491,58 @@ async fn prepare_user_reconcile(
         )));
     };
 
+    let pending = ownership.pending.as_ref();
+    let change = match pending {
+        Some(change)
+            if change_matches(change, client, user, credentials, existing_user.as_ref()) =>
+        {
+            Ok(None)
+        }
+        Some(_) => Err(RustfsClientError::ParseResponseFailed),
+        None => next_user_change(
+            client,
+            user,
+            credentials,
+            existing_user.as_ref(),
+            user_credentials_need_apply(previous.as_ref(), credentials, exists),
+        ),
+    };
+    match change {
+        Ok(Some(change)) => {
+            if change.action == ProvisioningUserAction::Create {
+                ownership.state = ProvisioningUserOwnershipState::PendingCreate;
+            }
+            ownership.pending = Some(change);
+            let checkpoint = checkpoint_update.get_or_insert_with(|| {
+                let item = run.item(
+                    previous.as_ref(),
+                    &user.name,
+                    ProvisioningItemState::Pending,
+                    Reason::ProvisioningPending,
+                    "Operator is preparing a conditional RustFS user change",
+                );
+                annotate_user_item(item, user, previous.as_ref(), None)
+            });
+            checkpoint.ownership = Some(ownership.clone());
+        }
+        Ok(None) => {}
+        Err(_) => {
+            let item = run.item(
+                previous.as_ref(),
+                &user.name,
+                ProvisioningItemState::Failed,
+                Reason::UserOwnershipConflict,
+                "RustFS user change requires the original caller, Secret version, principal and access conditions",
+            );
+            return UserReconcilePlan::Complete(Box::new(annotate_user_item(
+                item,
+                user,
+                previous.as_ref(),
+                None,
+            )));
+        }
+    }
+
     UserReconcilePlan::Prepared(Box::new(PreparedUserReconcile {
         user: user.clone(),
         credentials: credentials.clone(),
@@ -1499,7 +1556,7 @@ async fn execute_prepared_user(
     run: &mut ProvisioningRun<'_>,
     client: &RustfsAdminClient,
     prepared: PreparedUserReconcile,
-) -> ProvisioningUserStatus {
+) -> Result<ProvisioningUserStatus, CheckpointRetry> {
     let PreparedUserReconcile {
         user,
         credentials,
@@ -1509,39 +1566,72 @@ async fn execute_prepared_user(
     } = prepared;
     let previous = run.previous_user(&user.name).cloned();
 
-    let direct_policies_match = existing_user.as_ref().is_some_and(|info| {
-        info.policy_names.iter().collect::<BTreeSet<_>>()
-            == user.policies.iter().collect::<BTreeSet<_>>()
-    });
-    let credentials_applied = match sync_user_credentials(
-        client,
-        previous.as_ref(),
-        &credentials,
-        existing_user.as_ref(),
-    )
-    .await
+    let direct_policies_match = existing_user
+        .as_ref()
+        .is_some_and(|info| direct_policies_match(info, &user));
+    let credentials_applied = ownership
+        .pending
+        .as_ref()
+        .is_some_and(|change| change.action != ProvisioningUserAction::SetAccess);
+    if let Some(change) = &ownership.pending
+        && credentials_applied
     {
-        Ok(applied) => applied,
-        Err(error) => {
-            let item = run.item_from_admin_error(
+        // The original UUID and ETag are replayed even if the first call committed
+        // and the GET now shows a newer revision. Only its receipt proves ownership.
+        let follow_up = async {
+            let etag = sync_user_credentials(client, &credentials, change).await?;
+            let current = client
+                .get_user_info(&credentials.access_key)
+                .await?
+                .filter(|info| info.etag.as_ref() == Some(&etag))
+                .ok_or(RustfsClientError::ParseResponseFailed)?;
+            next_user_change(client, &user, &credentials, Some(&current), false)
+        }
+        .await;
+        let follow_up = match follow_up {
+            Ok(change) => change,
+            Err(error) => {
+                let item = run.item_from_admin_error(
+                    previous.as_ref(),
+                    &user.name,
+                    Reason::UserSecretInvalid,
+                    error,
+                    "failed to confirm RustFS user credentials",
+                );
+                let mut item = annotate_user_item(item, &user, previous.as_ref(), None);
+                item.ownership = Some(ownership);
+                return Ok(item);
+            }
+        };
+        ownership.state = ProvisioningUserOwnershipState::Managed;
+        ownership.pending = follow_up;
+        if ownership.pending.is_some() {
+            let item = run.item(
                 previous.as_ref(),
                 &user.name,
-                Reason::UserSecretInvalid,
-                error,
-                "failed to update RustFS user credentials",
+                ProvisioningItemState::Pending,
+                Reason::ProvisioningPending,
+                "Operator is preparing a conditional RustFS access change",
             );
-            let mut item = annotate_user_item(item, &user, previous.as_ref(), None);
-            item.ownership = Some(ownership);
-            return item;
+            let mut checkpoint =
+                annotate_user_item(item, &user, previous.as_ref(), Some(&credentials));
+            checkpoint.ownership = Some(ownership.clone());
+            match persist_user_ownership_checkpoints(run, std::slice::from_ref(&checkpoint)).await {
+                Ok(()) => {}
+                Err(CheckpointError::Retry(retry)) => return Err(retry),
+                Err(CheckpointError::Permanent { message }) => {
+                    checkpoint.state = ProvisioningItemState::Failed.as_str().to_owned();
+                    checkpoint.reason = Reason::UserOwnershipCheckpointFailed.as_str().to_owned();
+                    checkpoint.message = Some(message);
+                    return Ok(checkpoint);
+                }
+            }
         }
-    };
-
+    }
     ownership.state = ProvisioningUserOwnershipState::Managed;
-
-    if (credentials_applied || !direct_policies_match)
-        && let Err(error) = client
-            .set_user_policy(&credentials.access_key, &user.policies)
-            .await
+    if let Some(change) = &ownership.pending
+        && (credentials_applied || !direct_policies_match)
+        && let Err(error) = apply_user_access(client, &credentials, change).await
     {
         let item = run.item_from_admin_error(
             previous.as_ref(),
@@ -1552,8 +1642,9 @@ async fn execute_prepared_user(
         );
         let mut item = annotate_user_item(item, &user, previous.as_ref(), Some(&credentials));
         item.ownership = Some(ownership);
-        return item;
+        return Ok(item);
     }
+    ownership.pending = None;
 
     let message = if existing_user.is_none() {
         "RustFS user was created and direct policy mapping was applied"
@@ -1582,7 +1673,7 @@ async fn execute_prepared_user(
     };
     let mut item = annotate_user_item(item, &user, previous.as_ref(), Some(&credentials));
     item.ownership = Some(ownership);
-    item
+    Ok(item)
 }
 
 #[cfg(test)]
@@ -1621,7 +1712,9 @@ async fn reconcile_user(
                 );
                 return annotate_user_item(item, &prepared.user, previous.as_ref(), None);
             }
-            execute_prepared_user(run, client, *prepared).await
+            execute_prepared_user(run, client, *prepared)
+                .await
+                .expect("checkpoint should succeed")
         }
     }
 }
@@ -1650,6 +1743,13 @@ fn matching_user_ownership(
         );
     }
 
+    let pending_create = ownership
+        .pending
+        .as_ref()
+        .is_some_and(|change| change.action == ProvisioningUserAction::Create);
+    if (ownership.state == ProvisioningUserOwnershipState::PendingCreate) != pending_create {
+        return Err("Pending RustFS user creation requires the original creation request");
+    }
     Ok(Some(ownership.clone()))
 }
 
@@ -1686,21 +1786,30 @@ fn user_ownership(
         tenant_uid: tenant_uid.to_string(),
         user_name: user.name.clone(),
         access_key_hash: access_key_hash(&credentials.access_key),
+        pending: None,
     })
 }
 
 async fn persist_user_ownership_checkpoints(
-    run: &ProvisioningRun<'_>,
+    run: &mut ProvisioningRun<'_>,
     checkpoints: &[ProvisioningUserStatus],
 ) -> Result<(), CheckpointError> {
     if checkpoints.is_empty() {
         return Ok(());
     }
     let api: Api<Tenant> = Api::namespaced(run.ctx.client.clone(), run.namespace);
-    let latest = api
-        .get(&run.tenant.name())
-        .await
-        .map_err(classify_checkpoint_kube_error)?;
+    // Each later write uses the version returned by our previous status CAS.
+    // A concurrent update then conflicts instead of silently replacing a pending request.
+    let (latest, can_finalize) = if let Some(checkpoint) = &run.checkpoint {
+        (checkpoint.tenant.clone(), checkpoint.can_finalize)
+    } else {
+        let latest = api
+            .get(&run.tenant.name())
+            .await
+            .map_err(classify_checkpoint_kube_error)?;
+        let current = latest.metadata.resource_version == run.tenant.metadata.resource_version;
+        (latest, current)
+    };
     if latest.metadata.uid != run.tenant.metadata.uid
         || latest.metadata.generation != run.tenant.metadata.generation
     {
@@ -1723,7 +1832,7 @@ async fn persist_user_ownership_checkpoints(
                 .iter()
                 .find(|item| item.name == checkpoint.name)
         });
-        if latest_user != previous_user {
+        if run.checkpoint.is_none() && latest_user != previous_user {
             return Err(CheckpointError::Retry(CheckpointRetry {
                 message: format!(
                     "Tenant user '{}' provisioning status changed before persisting the RustFS user ownership checkpoint",
@@ -1775,7 +1884,14 @@ async fn persist_user_ownership_checkpoints(
         )
         .await
         .map_err(classify_checkpoint_kube_error)?;
-    if updated.metadata.resource_version.is_none() {
+    if updated
+        .metadata
+        .resource_version
+        .as_deref()
+        .is_none_or(str::is_empty)
+        || updated.metadata.uid != run.tenant.metadata.uid
+        || updated.metadata.generation != run.tenant.metadata.generation
+    {
         return Err(CheckpointError::Retry(CheckpointRetry {
             message: "Kubernetes accepted the RustFS user ownership checkpoint but omitted resourceVersion; retrying from fresh state"
                 .to_string(),
@@ -1801,6 +1917,10 @@ async fn persist_user_ownership_checkpoints(
             });
         }
     }
+    run.checkpoint = Some(UserCheckpoint {
+        tenant: updated,
+        can_finalize,
+    });
     Ok(())
 }
 
@@ -1923,29 +2043,132 @@ fn user_access_key_changed(
         .is_some_and(|previous_hash| previous_hash != current_hash)
 }
 
-async fn sync_user_credentials(
+fn direct_policies_match(info: &RustfsUserInfo, user: &ProvisioningUser) -> bool {
+    info.policy_names.iter().collect::<BTreeSet<_>>()
+        == user.policies.iter().collect::<BTreeSet<_>>()
+}
+
+fn next_user_change(
     client: &RustfsAdminClient,
-    previous: Option<&ProvisioningUserStatus>,
+    user: &ProvisioningUser,
     credentials: &UserCredentials,
     existing: Option<&RustfsUserInfo>,
-) -> Result<bool, RustfsClientError> {
-    if !user_credentials_need_apply(previous, credentials, existing.is_some()) {
-        return Ok(false);
-    }
+    update_credentials: bool,
+) -> Result<Option<ProvisioningUserChange>, RustfsClientError> {
+    use ProvisioningUserAction::{Create, ResetSecret, SetAccess};
+    use RustfsClientError::ParseResponseFailed as Invalid;
+    let action = match existing {
+        None => Create,
+        Some(_) if update_credentials => ResetSecret,
+        Some(info) if direct_policies_match(info, user) => return Ok(None),
+        Some(_) => SetAccess,
+    };
+    let user_etag = existing
+        .map(|info| info.etag.clone().ok_or(Invalid))
+        .transpose()?;
+    let (access_etag, policies) = if action == SetAccess {
+        let etag = existing
+            .and_then(|info| info.access_etag.clone())
+            .ok_or(Invalid)?;
+        (Some(etag), user.policies.clone())
+    } else {
+        (None, Vec::new())
+    };
+    Ok(Some(ProvisioningUserChange {
+        action,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        caller_hash: client.operation_caller_hash(),
+        secret_name: credentials.secret_name.clone(),
+        secret_resource_version: credentials
+            .resource_version
+            .clone()
+            .filter(|v| !v.is_empty())
+            .ok_or(Invalid)?,
+        user_etag,
+        access_etag,
+        policies,
+    }))
+}
 
-    match existing {
-        Some(user) => {
-            client
-                .reset_user_secret(&credentials.access_key, &credentials.secret_key, user)
-                .await?
-        }
-        None => {
-            client
-                .add_user(&credentials.access_key, &credentials.secret_key)
-                .await?
-        }
+fn change_matches(
+    change: &ProvisioningUserChange,
+    client: &RustfsAdminClient,
+    user: &ProvisioningUser,
+    credentials: &UserCredentials,
+    current: Option<&RustfsUserInfo>,
+) -> bool {
+    if super::operation_request_id(&change.request_id).is_none()
+        || change.caller_hash != client.operation_caller_hash()
+        || change.secret_name != credentials.secret_name
+        || change.secret_resource_version.is_empty()
+        || Some(&change.secret_resource_version) != credentials.resource_version.as_ref()
+    {
+        return false;
     }
-    Ok(true)
+    match change.action {
+        ProvisioningUserAction::Create => {
+            change.user_etag.is_none() && change.access_etag.is_none() && change.policies.is_empty()
+        }
+        ProvisioningUserAction::ResetSecret => {
+            current.is_some()
+                && change.user_etag.is_some()
+                && change.access_etag.is_none()
+                && change.policies.is_empty()
+        }
+        ProvisioningUserAction::SetAccess => current.is_some_and(|info| {
+            change.policies == user.policies
+                && !change.policies.is_empty()
+                && change.user_etag.is_some()
+                && change.user_etag == info.etag
+                && change.access_etag.is_some()
+                && (change.access_etag == info.access_etag || direct_policies_match(info, user))
+        }),
+    }
+}
+
+async fn sync_user_credentials(
+    client: &RustfsAdminClient,
+    credentials: &UserCredentials,
+    change: &ProvisioningUserChange,
+) -> Result<String, RustfsClientError> {
+    use RustfsClientError::ParseResponseFailed as Invalid;
+    let id = super::operation_request_id(&change.request_id).ok_or(Invalid)?;
+    match change.action {
+        ProvisioningUserAction::Create => {
+            client
+                .create_user_with_id(&credentials.access_key, &credentials.secret_key, id)
+                .await
+        }
+        ProvisioningUserAction::ResetSecret => {
+            client
+                .reset_user_secret_with_id(
+                    &credentials.access_key,
+                    &credentials.secret_key,
+                    change.user_etag.as_deref().ok_or(Invalid)?,
+                    id,
+                )
+                .await
+        }
+        ProvisioningUserAction::SetAccess => Err(Invalid),
+    }
+}
+
+async fn apply_user_access(
+    client: &RustfsAdminClient,
+    credentials: &UserCredentials,
+    change: &ProvisioningUserChange,
+) -> Result<(), RustfsClientError> {
+    use RustfsClientError::ParseResponseFailed as Invalid;
+    client
+        .set_user_access_with_id(
+            &credentials.access_key,
+            &change.policies,
+            change.user_etag.as_deref().ok_or(Invalid)?,
+            change.access_etag.as_deref().ok_or(Invalid)?,
+            super::operation_request_id(&change.request_id).ok_or(Invalid)?,
+        )
+        .await
+        .map(drop)
 }
 
 fn user_credentials_need_apply(
@@ -5178,6 +5401,7 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
         let request_count = Arc::new(AtomicUsize::new(0));
@@ -5265,6 +5489,7 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
         let client = RustfsAdminClient::new_with_base_url(
@@ -5380,6 +5605,7 @@ mod tests {
             tenant_uid: "tenant-uid-a".to_string(),
             user_name: "app-user".to_string(),
             access_key_hash: access_key_hash("appuser01"),
+            pending: None,
         });
         item
     }
@@ -5498,16 +5724,18 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
-        let winner = make_run();
-        let loser = make_run();
+        let mut winner = make_run();
+        let mut loser = make_run();
 
-        persist_user_ownership_checkpoints(&winner, std::slice::from_ref(&checkpoint))
+        persist_user_ownership_checkpoints(&mut winner, std::slice::from_ref(&checkpoint))
             .await
             .expect("first reconciler should persist its checkpoint");
-        let error = persist_user_ownership_checkpoints(&loser, std::slice::from_ref(&checkpoint))
-            .await
-            .expect_err("stale reconciler should lose the CAS");
+        let error =
+            persist_user_ownership_checkpoints(&mut loser, std::slice::from_ref(&checkpoint))
+                .await
+                .expect_err("stale reconciler should lose the CAS");
 
         match error {
             CheckpointError::Retry(CheckpointRetry { retry_after, .. }) => {
@@ -5591,7 +5819,7 @@ mod tests {
             }
         });
         let ctx = Context::new(Client::new(kube_service, "default"));
-        let run = ProvisioningRun {
+        let mut run = ProvisioningRun {
             ctx: &ctx,
             tenant: &tenant,
             namespace: "storage",
@@ -5600,8 +5828,9 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
-        persist_user_ownership_checkpoints(&run, &[first, second])
+        persist_user_ownership_checkpoints(&mut run, &[first, second])
             .await
             .expect("all checkpoints should be persisted together");
 
@@ -5676,6 +5905,7 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
         let write_requests = Arc::new(AtomicUsize::new(0));
@@ -5752,54 +5982,47 @@ mod tests {
             .as_mut()
             .expect("Tenant should have status")
             .current_state = "latest-controller-state".to_string();
-        let mut persisted_tenant = latest_tenant.clone();
-        persisted_tenant.metadata.resource_version = Some("19".to_string());
-        let mut persisted_checkpoint =
-            owned_user_status(ProvisioningUserOwnershipState::PendingCreate, "5");
-        persisted_checkpoint.state = ProvisioningItemState::Pending.as_str().to_string();
-        persisted_tenant
-            .status
-            .as_mut()
-            .expect("Tenant should have status")
-            .provisioning
-            .users = vec![persisted_checkpoint];
         let kube_sequence = sequence.clone();
         let kube_patch = captured_patch.clone();
         let kube_service = service_fn(move |request: http::Request<KubeBody>| {
             let kube_sequence = kube_sequence.clone();
-            let kube_patch = kube_patch.clone();
-            let latest_tenant = latest_tenant.clone();
-            let persisted_tenant = persisted_tenant.clone();
+            let mut latest_tenant = latest_tenant.clone();
+            let captured_patch = kube_patch.clone();
+
             async move {
-                let response_tenant = if request.method() == http::Method::GET {
+                if request.method() == http::Method::GET {
                     assert!(request.uri().path().ends_with("/tenants/tenant-a"));
-                    assert_eq!(kube_sequence.load(Ordering::SeqCst), 1);
-                    kube_sequence.store(2, Ordering::SeqCst);
-                    latest_tenant
+                    assert_eq!(kube_sequence.fetch_add(1, Ordering::SeqCst), 1);
                 } else {
                     assert_eq!(request.method(), http::Method::PATCH);
                     assert!(request.uri().path().ends_with("/tenants/tenant-a/status"));
-                    assert_eq!(kube_sequence.load(Ordering::SeqCst), 2);
-                    let body = request
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("status patch body should be readable")
-                        .to_bytes();
-                    let patch: Value =
-                        serde_json::from_slice(&body).expect("status patch should be JSON");
-                    *kube_patch.lock().await = patch;
-                    kube_sequence.store(3, Ordering::SeqCst);
-                    persisted_tenant
-                };
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let patch: Value = serde_json::from_slice(&body).unwrap();
+                    latest_tenant.status =
+                        Some(serde_json::from_value(patch["status"].clone()).unwrap());
+                    match kube_sequence.fetch_add(1, Ordering::SeqCst) {
+                        2 => {
+                            assert_eq!(patch["metadata"]["resourceVersion"], "18");
+                            latest_tenant.metadata.resource_version = Some("19".into());
+                            *captured_patch.lock().await = patch;
+                        }
+                        4 => {
+                            assert_eq!(patch["metadata"]["resourceVersion"], "19");
+                            latest_tenant.metadata.resource_version = Some("20".into());
+                            let change = &patch["status"]["provisioning"]["users"][0]["ownership"]
+                                ["pending"];
+                            assert_eq!(change["action"], "SetAccess");
+                            assert_eq!(change["userEtag"], "user-revision");
+                            assert_eq!(change["accessEtag"], "access-revision");
+                        }
+                        other => panic!("unexpected checkpoint at {other}"),
+                    }
+                }
                 Ok::<_, Infallible>(
                     http::Response::builder()
                         .header("content-type", "application/json")
-                        .body(KubeBody::from(
-                            serde_json::to_vec(&response_tenant)
-                                .expect("Tenant response should serialize"),
-                        ))
-                        .expect("response should build"),
+                        .body(KubeBody::from(serde_json::to_vec(&latest_tenant).unwrap()))
+                        .unwrap(),
                 )
             }
         });
@@ -5813,6 +6036,7 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
         let get_sequence = sequence.clone();
@@ -5849,8 +6073,8 @@ mod tests {
                 post(move || {
                     let policy_sequence = policy_sequence.clone();
                     async move {
-                        assert_eq!(policy_sequence.load(Ordering::SeqCst), 4);
-                        policy_sequence.store(5, Ordering::SeqCst);
+                        assert_eq!(policy_sequence.load(Ordering::SeqCst), 5);
+                        policy_sequence.store(6, Ordering::SeqCst);
                         user_response("readwrite")
                     }
                 }),
@@ -5878,7 +6102,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(sequence.load(Ordering::SeqCst), 5);
+        assert_eq!(sequence.load(Ordering::SeqCst), 6);
         assert_eq!(item.state, ProvisioningItemState::Ready.as_str());
         assert_eq!(
             item.ownership.as_ref().map(|ownership| ownership.state),
@@ -5961,6 +6185,7 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
         let write_requests = Arc::new(AtomicUsize::new(0));
@@ -6074,7 +6299,7 @@ mod tests {
             }
         });
         let ctx = Context::new(Client::new(kube_service, "default"));
-        let run = ProvisioningRun {
+        let mut run = ProvisioningRun {
             ctx: &ctx,
             tenant: &tenant,
             namespace: "storage",
@@ -6083,14 +6308,117 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
-        let error = persist_user_ownership_checkpoints(&run, std::slice::from_ref(&checkpoint))
+        let error = persist_user_ownership_checkpoints(&mut run, std::slice::from_ref(&checkpoint))
             .await
             .expect_err("rewritten checkpoint state must be rejected");
 
         assert!(matches!(error, CheckpointError::Permanent { .. }));
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    fn checkpoint_context(tenant: Tenant) -> Context {
+        let state = Arc::new(Mutex::new(tenant));
+        let service = service_fn(move |request: http::Request<KubeBody>| {
+            let state = state.clone();
+            async move {
+                let mut tenant = state.lock().await;
+                if request.method() == http::Method::PATCH {
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let patch: Value = serde_json::from_slice(&body).unwrap();
+                    let version = tenant.metadata.resource_version.as_ref().unwrap();
+                    assert_eq!(&patch["metadata"]["resourceVersion"], version);
+                    tenant.metadata.resource_version =
+                        Some((version.parse::<u64>().unwrap() + 1).to_string());
+                    tenant.status = Some(serde_json::from_value(patch["status"].clone()).unwrap());
+                    assert!(!patch.to_string().contains("super-secret-value"));
+                } else {
+                    assert_eq!(request.method(), http::Method::GET);
+                }
+                Ok::<_, Infallible>(
+                    http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(KubeBody::from(serde_json::to_vec(&*tenant).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        Context::new(Client::new(service, "default"))
+    }
+
+    #[tokio::test]
+    async fn lost_user_reset_replays_original_request_and_revision() -> std::io::Result<()> {
+        type Resets = Arc<Mutex<Vec<Value>>>;
+        let resets = Resets::default();
+        let router = Router::new()
+            .route(
+                "/rustfs/admin/v5/users/appuser01",
+                get(|State(resets): State<Resets>| async move {
+                    let mut response = user_response("read");
+                    if !resets.lock().await.is_empty() {
+                        response.0["etag"] = "rotated-revision".into();
+                    }
+                    response
+                }),
+            )
+            .route(
+                "/rustfs/admin/v5/users/appuser01:resetSecret",
+                post(|State(resets): State<Resets>, axum::Json(query): axum::Json<Value>| async move {
+                    let mut resets = resets.lock().await;
+                    resets.push(query);
+                    if resets.len() == 1 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    axum::Json(serde_json::json!({"sessionsRevoked":true,"etag":"rotated-revision"})).into_response()
+                }),
+            )
+            .with_state(resets.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client =
+            RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
+        let user = provisioning_user("app-user", "app-user-secret", "read");
+        let policies = BTreeMap::from([("read".into(), "{}".into())]);
+        let mut previous = owned_user_status(ProvisioningUserOwnershipState::Managed, "5");
+
+        for (version, expected) in [
+            ("6", ProvisioningItemState::Pending),
+            ("6", ProvisioningItemState::Ready),
+            ("7", ProvisioningItemState::Ready),
+        ] {
+            let tenant = provisioning_test_tenant(
+                user.clone(),
+                ProvisioningStatus {
+                    users: vec![previous.clone()],
+                    ..Default::default()
+                },
+            );
+            let ctx = checkpoint_context(tenant.clone());
+            let mut run = empty_run(&ctx, &tenant);
+            run.previous.users.push(previous);
+            previous = reconcile_user(
+                &mut run,
+                &client,
+                &policies,
+                &BTreeSet::new(),
+                &user,
+                &user_credentials(version),
+            )
+            .await;
+            assert_eq!(previous.state, expected.as_str());
+        }
+        let requests = resets.lock().await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["etag"], "user-revision");
+        assert_eq!(requests[1]["etag"], requests[0]["etag"]);
+        assert_eq!(requests[0]["requestId"], requests[1]["requestId"]);
+        assert_ne!(requests[1]["requestId"], requests[2]["requestId"]);
+        assert_eq!(requests[2]["etag"], "rotated-revision");
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]
@@ -6121,7 +6449,8 @@ mod tests {
                         if action == ":resetSecret" {
                             binding.lock().await.add_calls += 1;
                             return Body::from(
-                                serde_json::json!({"sessionsRevoked":true}).to_string(),
+                                serde_json::json!({"sessionsRevoked":true,"etag":"user-revision"})
+                                    .to_string(),
                             );
                         }
                         assert_eq!(action, ":setAccess");
@@ -6150,12 +6479,10 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
         let client =
             RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
-        let ctx = empty_kube_context();
         let mut user = provisioning_user("app-user", "app-user-secret", "read");
         user.policies.push("write".into());
         let policies =
             BTreeMap::from([("read".into(), "{}".into()), ("write".into(), "{}".into())]);
-        let tenant = provisioning_test_tenant(user.clone(), ProvisioningStatus::default());
         let mut previous = owned_user_status(ProvisioningUserOwnershipState::Managed, "5");
 
         for (drift, version, expected_state, adds, sets) in [
@@ -6176,6 +6503,14 @@ mod tests {
             if let Some(direct) = drift {
                 binding.lock().await.direct = direct.to_string();
             }
+            let tenant = provisioning_test_tenant(
+                user.clone(),
+                ProvisioningStatus {
+                    users: vec![previous.clone()],
+                    ..Default::default()
+                },
+            );
+            let ctx = checkpoint_context(tenant.clone());
             let mut run = empty_run(&ctx, &tenant);
             run.previous.users.push(previous);
             previous = reconcile_user(
@@ -6198,28 +6533,21 @@ mod tests {
 
     #[tokio::test]
     async fn pending_user_checkpoint_recovers_after_create_before_status_crash() {
-        let kube_requests = Arc::new(AtomicUsize::new(0));
-        let kube_request_count = kube_requests.clone();
-        let kube_service = service_fn(move |_request: http::Request<KubeBody>| {
-            let kube_request_count = kube_request_count.clone();
-            async move {
-                kube_request_count.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, Infallible>(
-                    http::Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(KubeBody::empty())
-                        .expect("response should build"),
-                )
-            }
-        });
-        let ctx = Context::new(Client::new(kube_service, "default"));
         let user = provisioning_user("app-user", "app-user-secret", "readwrite");
-        let previous_user = owned_user_status(ProvisioningUserOwnershipState::PendingCreate, "5");
+        let mut previous_user =
+            owned_user_status(ProvisioningUserOwnershipState::PendingCreate, "5");
+        let original = RustfsAdminClient::new_with_base_url("http://127.0.0.1", "access", "secret");
+        let pending = next_user_change(&original, &user, &user_credentials("5"), None, true)
+            .unwrap()
+            .unwrap();
+        let replay_id = pending.request_id.clone();
+        previous_user.ownership.as_mut().unwrap().pending = Some(pending);
         let previous = ProvisioningStatus {
             users: vec![previous_user],
             ..Default::default()
         };
         let tenant = provisioning_test_tenant(user.clone(), previous.clone());
+        let ctx = checkpoint_context(tenant.clone());
         let mut run = ProvisioningRun {
             ctx: &ctx,
             tenant: &tenant,
@@ -6229,13 +6557,28 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
         let add_requests = Arc::new(AtomicUsize::new(0));
         let policy_requests = Arc::new(AtomicUsize::new(0));
         let add_count = add_requests.clone();
         let policy_count = policy_requests.clone();
+        let replays = Arc::new(AtomicUsize::new(0));
+        let replay_count = replays.clone();
         let router = Router::new()
+            .route(
+                "/rustfs/admin/v5/users",
+                post(move |axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                    let replay_id = replay_id.clone();
+                    let replay_count = replay_count.clone();
+                    async move {
+                        assert!(query.unwrap().split('&').any(|part| part == format!("requestId={replay_id}")));
+                        replay_count.fetch_add(1, Ordering::SeqCst);
+                        user_response("")
+                    }
+                }),
+            )
             .route(
                 "/rustfs/admin/v5/users/appuser01",
                 get(|| async { user_response("") }),
@@ -6250,7 +6593,7 @@ mod tests {
                         async move {
                             if action == ":resetSecret" {
                                 add_count.fetch_add(1, Ordering::SeqCst);
-                                return axum::Json(serde_json::json!({"sessionsRevoked":true}));
+                                return axum::Json(serde_json::json!({"sessionsRevoked":true,"etag":"user-revision"}));
                             }
                             assert_eq!(action, ":setAccess");
 
@@ -6272,6 +6615,38 @@ mod tests {
         let client =
             RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
 
+        let policies = BTreeMap::from([("readwrite".to_string(), "{}".to_string())]);
+        for invalid in ["missing", "caller", "secret", "request"] {
+            let mut old = run.previous.clone();
+            let proof = old.users[0].ownership.as_mut().unwrap();
+            match invalid {
+                "missing" => proof.pending = None,
+                "caller" => proof.pending.as_mut().unwrap().caller_hash = "other".into(),
+                "secret" => proof.pending.as_mut().unwrap().secret_resource_version = "6".into(),
+                _ => proof.pending.as_mut().unwrap().request_id = uuid::Uuid::nil().to_string(),
+            }
+            let stale = provisioning_test_tenant(user.clone(), old.clone());
+            let kube = checkpoint_context(stale.clone());
+            let mut blocked = empty_run(&kube, &stale);
+            blocked.previous = old;
+            let result = reconcile_user(
+                &mut blocked,
+                &client,
+                &policies,
+                &BTreeSet::new(),
+                &user,
+                &user_credentials("5"),
+            )
+            .await;
+            assert_eq!(
+                result.reason,
+                Reason::UserOwnershipConflict.as_str(),
+                "{invalid}"
+            );
+            assert!(blocked.checkpoint.is_none());
+            assert_eq!(policy_requests.load(Ordering::SeqCst), 0);
+            assert_eq!(replays.load(Ordering::SeqCst), 0);
+        }
         let item = reconcile_user(
             &mut run,
             &client,
@@ -6282,9 +6657,30 @@ mod tests {
         )
         .await;
 
+        assert_eq!(replays.load(Ordering::SeqCst), 1);
         assert_eq!(add_requests.load(Ordering::SeqCst), 0);
         assert_eq!(policy_requests.load(Ordering::SeqCst), 1);
-        assert_eq!(kube_requests.load(Ordering::SeqCst), 0);
+        // The credential was already observed. Only the new policy intent needs a checkpoint.
+        let checkpoint = run.checkpoint.as_ref().unwrap();
+        assert_eq!(
+            checkpoint.tenant.metadata.resource_version.as_deref(),
+            Some("18")
+        );
+        let pending = &checkpoint
+            .tenant
+            .status
+            .as_ref()
+            .unwrap()
+            .provisioning
+            .users[0]
+            .ownership
+            .as_ref()
+            .unwrap()
+            .pending;
+        assert_eq!(
+            pending.as_ref().unwrap().action,
+            ProvisioningUserAction::SetAccess
+        );
         assert_eq!(
             item.ownership.as_ref().map(|ownership| ownership.state),
             Some(ProvisioningUserOwnershipState::Managed)
@@ -6306,39 +6702,47 @@ mod tests {
         let tenant = provisioning_test_tenant(user.clone(), previous.clone());
         let mut latest_tenant = tenant.clone();
         latest_tenant.metadata.resource_version = Some("18".to_string());
-        let mut persisted_tenant = latest_tenant.clone();
-        persisted_tenant.metadata.resource_version = Some("19".to_string());
-        let persisted_checkpoint = owned_user_status(ProvisioningUserOwnershipState::Managed, "4");
-        persisted_tenant
-            .status
-            .as_mut()
-            .expect("Tenant should have status")
-            .provisioning
-            .users = vec![persisted_checkpoint];
         let kube_sequence = sequence.clone();
         let kube_service = service_fn(move |request: http::Request<KubeBody>| {
             let kube_sequence = kube_sequence.clone();
-            let latest_tenant = latest_tenant.clone();
-            let persisted_tenant = persisted_tenant.clone();
+            let mut latest_tenant = latest_tenant.clone();
+
             async move {
-                let response_tenant = if request.method() == http::Method::GET {
-                    assert_eq!(kube_sequence.load(Ordering::SeqCst), 1);
-                    kube_sequence.store(2, Ordering::SeqCst);
-                    latest_tenant
+                if request.method() == http::Method::GET {
+                    assert!(request.uri().path().ends_with("/tenants/tenant-a"));
+                    assert_eq!(kube_sequence.fetch_add(1, Ordering::SeqCst), 1);
                 } else {
                     assert_eq!(request.method(), http::Method::PATCH);
-                    assert_eq!(kube_sequence.load(Ordering::SeqCst), 2);
-                    kube_sequence.store(3, Ordering::SeqCst);
-                    persisted_tenant
-                };
+                    assert!(request.uri().path().ends_with("/tenants/tenant-a/status"));
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let patch: Value = serde_json::from_slice(&body).unwrap();
+                    latest_tenant.status =
+                        Some(serde_json::from_value(patch["status"].clone()).unwrap());
+                    match kube_sequence.fetch_add(1, Ordering::SeqCst) {
+                        2 => {
+                            assert_eq!(patch["metadata"]["resourceVersion"], "18");
+                            latest_tenant.metadata.resource_version = Some("19".into());
+                            let checkpoint = &patch["status"]["provisioning"]["users"][0];
+                            assert_eq!(checkpoint["observedSecretResourceVersion"], "4");
+                            assert_eq!(checkpoint["ownership"]["pending"]["action"], "ResetSecret");
+                        }
+                        4 => {
+                            assert_eq!(patch["metadata"]["resourceVersion"], "19");
+                            latest_tenant.metadata.resource_version = Some("20".into());
+                            let change = &patch["status"]["provisioning"]["users"][0]["ownership"]
+                                ["pending"];
+                            assert_eq!(change["action"], "SetAccess");
+                            assert_eq!(change["userEtag"], "user-revision");
+                            assert_eq!(change["accessEtag"], "access-revision");
+                        }
+                        other => panic!("unexpected checkpoint at {other}"),
+                    }
+                }
                 Ok::<_, Infallible>(
                     http::Response::builder()
                         .header("content-type", "application/json")
-                        .body(KubeBody::from(
-                            serde_json::to_vec(&response_tenant)
-                                .expect("Tenant response should serialize"),
-                        ))
-                        .expect("response should build"),
+                        .body(KubeBody::from(serde_json::to_vec(&latest_tenant).unwrap()))
+                        .unwrap(),
                 )
             }
         });
@@ -6352,6 +6756,7 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         };
 
         let add_requests = Arc::new(AtomicUsize::new(0));
@@ -6389,12 +6794,12 @@ mod tests {
                                 assert_eq!(add_sequence.load(Ordering::SeqCst), 3);
                                 add_sequence.store(4, Ordering::SeqCst);
                                 add_count.fetch_add(1, Ordering::SeqCst);
-                                return axum::Json(serde_json::json!({"sessionsRevoked":true}));
+                                return axum::Json(serde_json::json!({"sessionsRevoked":true,"etag":"user-revision"}));
                             }
                             assert_eq!(action, ":setAccess");
 
-                            assert_eq!(policy_sequence.load(Ordering::SeqCst), 4);
-                            policy_sequence.store(5, Ordering::SeqCst);
+                            assert_eq!(policy_sequence.load(Ordering::SeqCst), 5);
+                            policy_sequence.store(6, Ordering::SeqCst);
                             policy_count.fetch_add(1, Ordering::SeqCst);
                             user_response("readwrite")
                         }
@@ -6425,7 +6830,7 @@ mod tests {
 
         assert_eq!(add_requests.load(Ordering::SeqCst), 1);
         assert_eq!(policy_requests.load(Ordering::SeqCst), 1);
-        assert_eq!(sequence.load(Ordering::SeqCst), 5);
+        assert_eq!(sequence.load(Ordering::SeqCst), 6);
         assert_eq!(item.state, ProvisioningItemState::Ready.as_str());
         assert_eq!(item.observed_secret_resource_version.as_deref(), Some("5"));
         assert_eq!(
@@ -6600,7 +7005,9 @@ mod tests {
                         *c.body.lock().await =
                             String::from_utf8(body_bytes.to_vec()).expect("body should be UTF-8");
 
-                        axum::Json(serde_json::json!({"sessionsRevoked":true}))
+                        axum::Json(
+                            serde_json::json!({"sessionsRevoked":true,"etag":"user-revision"}),
+                        )
                     },
                 ),
             )
@@ -6632,23 +7039,26 @@ mod tests {
             resource_version: Some("2".to_string()),
         };
 
-        let applied = sync_user_credentials(
+        let change = next_user_change(
             &client,
-            Some(&previous),
+            &provisioning_user("app-user", "app-user", "read"),
             &credentials,
             Some(&RustfsUserInfo {
                 etag: Some("current".into()),
                 ..Default::default()
             }),
+            user_credentials_need_apply(Some(&previous), &credentials, true),
         )
-        .await
-        .expect("rotated secret should be applied");
-
-        assert!(applied);
+        .expect("valid request")
+        .expect("rotation is required");
+        let applied = sync_user_credentials(&client, &credentials, &change)
+            .await
+            .expect("rotated secret should be applied");
+        assert_eq!(applied, "user-revision");
         assert_eq!(
             serde_json::from_str::<Value>(&capture.body.lock().await)
                 .expect("request body should be JSON"),
-            serde_json::json!({"newSecretKey": "rotated-secret", "etag":"current"})
+            serde_json::json!({"newSecretKey": "rotated-secret", "etag":"current","requestId":change.request_id})
         );
         server.abort();
     }
@@ -6952,6 +7362,7 @@ mod tests {
             status: ProvisioningStatus::default(),
             failures: Vec::new(),
             retry: None,
+            checkpoint: None,
         }
     }
 

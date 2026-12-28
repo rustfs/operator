@@ -1221,7 +1221,7 @@ fn update_pool_summary(
 
 pub(super) async fn finalize_tenant_status(
     ctx: &Context,
-    tenant: &Tenant,
+    tenant: &mut Tenant,
     summary: PoolReconcileSummary,
     tls_plan: TlsPlan,
     pod_cleanup_outcome: PodCleanupOutcome,

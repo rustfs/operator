@@ -4359,6 +4359,43 @@ spec:
                           properties:
                             accessKeyHash:
                               type: string
+                            pending:
+                              description: |-
+                                The original Admin V5 request and its conditions survive a lost reply.
+                                The referenced Secret version identifies credential changes without storing a password digest.
+                              nullable: true
+                              properties:
+                                accessEtag:
+                                  nullable: true
+                                  type: string
+                                action:
+                                  enum:
+                                  - Create
+                                  - ResetSecret
+                                  - SetAccess
+                                  type: string
+                                callerHash:
+                                  type: string
+                                policies:
+                                  items:
+                                    type: string
+                                  type: array
+                                requestId:
+                                  type: string
+                                secretName:
+                                  type: string
+                                secretResourceVersion:
+                                  type: string
+                                userEtag:
+                                  nullable: true
+                                  type: string
+                              required:
+                              - action
+                              - callerHash
+                              - requestId
+                              - secretName
+                              - secretResourceVersion
+                              type: object
                             state:
                               enum:
                               - PendingCreate

@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snafu::{ResultExt, Snafu};
 use tracing::info;
+use uuid::Uuid;
 
 const PROOF_KEY: &str = "proof";
 const CAS_RETRIES: usize = 8;
@@ -58,6 +59,30 @@ pub struct Binding {
     pub policy: String,
     pub user_etag: String,
     pub access_etag: String,
+    pub secret_version: String,
+    pub caller_hash: String,
+    pub detach_id: Uuid,
+    pub delete_id: Uuid,
+}
+
+/// Saved before the credential request. The original reset condition remains
+/// in the previous binding until the new grant has been confirmed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantChange {
+    pub policy: String,
+    pub secret_version: String,
+    pub caller_hash: String,
+    pub credential_id: Uuid,
+    pub access_id: Uuid,
+    pub access: Option<AccessCondition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessCondition {
+    pub user_etag: String,
+    pub access_etag: String,
 }
 
 /// Atomic `{backend_id, account_id}` uniqueness claim. Its existence under
@@ -73,6 +98,7 @@ pub struct AccountClaim {
     pub state: ClaimState,
     #[serde(default)]
     pub binding: Option<Binding>,
+    pub pending: Option<GrantChange>,
 }
 
 /// `grant_name -> account_id` pointer, enabling idempotent resume of a COSI
@@ -226,6 +252,17 @@ impl OwnershipStore {
 
         for _ in 0..CAS_RETRIES {
             let mut cm = self.api.get(name).await.context(KubeSnafu)?;
+            if cm
+                .metadata
+                .resource_version
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                return Err(OwnershipError::InvalidProof {
+                    grant: name.into(),
+                    detail: "missing resourceVersion".into(),
+                });
+            }
             let mut data = cm.data.take().unwrap_or_default();
             let current = data
                 .get(PROOF_KEY)
@@ -239,7 +276,17 @@ impl OwnershipStore {
             data.insert(PROOF_KEY.to_string(), raw.clone());
             cm.data = Some(data);
             match self.api.replace(name, &PostParams::default(), &cm).await {
-                Ok(_) => return Ok(()),
+                Ok(saved)
+                    if saved.data.as_ref().and_then(|data| data.get(PROOF_KEY)) == Some(&raw) =>
+                {
+                    return Ok(());
+                }
+                Ok(_) => {
+                    return Err(OwnershipError::InvalidProof {
+                        grant: name.into(),
+                        detail: "ownership update was not persisted".into(),
+                    });
+                }
                 Err(kube::Error::Api(err)) if err.code == 409 => continue,
                 Err(source) => return Err(source).context(KubeSnafu),
             }
@@ -271,13 +318,6 @@ impl OwnershipStore {
     /// evaluated on every call, including CAS retries, since the claim
     /// object's existence under a deterministic name is itself the
     /// uniqueness check.
-    ///
-    /// `freshly_claimed` is true only when this call is the very first ever
-    /// to claim `{backend_id, account_id}` for `grant_name` — i.e. neither a
-    /// resumed grant record nor an adopted claim from a prior crashed
-    /// attempt of this same grant. Callers use this to detect a RustFS user
-    /// that already exists under the access key without this driver ever
-    /// having claimed it (an orphan/foreign user).
     pub async fn claim_account(
         &self,
         backend_id: &str,
@@ -285,9 +325,18 @@ impl OwnershipStore {
         account_id: &str,
         access_key_hash: &str,
         cred_secret_name: &str,
-    ) -> Result<(AccountClaim, bool), OwnershipError> {
+    ) -> Result<AccountClaim, OwnershipError> {
         if let Some(record) = self.get_grant_record(grant_name).await? {
             logic::check_access_key_immutable(grant_name, account_id, &record)?;
+            if record.backend_id != backend_id
+                || record.grant_name != grant_name
+                || record.cred_secret_name != cred_secret_name
+            {
+                return Err(OwnershipError::InvalidProof {
+                    grant: grant_name.into(),
+                    detail: "grant record mismatch".into(),
+                });
+            }
             let claim = self
                 .get_account_claim(backend_id, account_id)
                 .await?
@@ -296,7 +345,7 @@ impl OwnershipStore {
                     detail: "grant record exists but account claim is missing".into(),
                 })?;
             logic::resolve_claim_conflict(grant_name, account_id, backend_id, &claim)?;
-            return Ok((claim, false));
+            return Ok(claim);
         }
 
         let claim_name = account_claim_name(backend_id, account_id);
@@ -308,11 +357,12 @@ impl OwnershipStore {
             cred_secret_name: cred_secret_name.to_string(),
             state: ClaimState::PendingCreate,
             binding: None,
+            pending: None,
         };
 
-        let (claim, freshly_claimed) = if self.try_create(&claim_name, &fresh).await? {
+        let claim = if self.try_create(&claim_name, &fresh).await? {
             info!(grant = %grant_name, account = %account_id, "claimed account ownership");
-            (fresh, true)
+            fresh
         } else {
             let existing = self
                 .get_account_claim(backend_id, account_id)
@@ -324,7 +374,7 @@ impl OwnershipStore {
             // Crash resume: we created this claim on a previous attempt but
             // died before the grant record was written below.
             logic::resolve_claim_conflict(grant_name, account_id, backend_id, &existing)?;
-            (existing, false)
+            existing
         };
 
         let record = GrantRecord {
@@ -344,15 +394,35 @@ impl OwnershipStore {
                     detail: "grant record create conflicted but object is now missing".into(),
                 }
             })?;
-            if existing.account_id != account_id {
+            if existing.backend_id != backend_id
+                || existing.account_id != account_id
+                || existing.grant_name != grant_name
+                || existing.cred_secret_name != cred_secret_name
+            {
                 return Err(OwnershipError::InvalidProof {
                     grant: grant_name.to_string(),
-                    detail: "grant record race resolved to a different account_id".into(),
+                    detail: "grant record race resolved to a different binding".into(),
                 });
             }
         }
 
-        Ok((claim, freshly_claimed))
+        Ok(claim)
+    }
+
+    pub async fn save_pending(
+        &self,
+        previous: &AccountClaim,
+        pending: GrantChange,
+    ) -> Result<AccountClaim, OwnershipError> {
+        let mut next = previous.clone();
+        next.pending = Some(pending);
+        self.replace_object(
+            &account_claim_name(&next.backend_id, &next.account_id),
+            previous,
+            &next,
+        )
+        .await?;
+        Ok(next)
     }
 
     pub async fn mark_ready(
@@ -363,6 +433,7 @@ impl OwnershipStore {
         let mut claim = previous.clone();
         claim.state = ClaimState::Ready;
         claim.binding = Some(binding);
+        claim.pending = None;
         self.replace_object(
             &account_claim_name(&claim.backend_id, &claim.account_id),
             previous,
@@ -501,6 +572,7 @@ mod tests {
             cred_secret_name: "cosi-cred-ba-1".into(),
             state,
             binding: None,
+            pending: None,
         }
     }
 
@@ -564,6 +636,7 @@ mod tests {
             cred_secret_name: "cosi-cred-ba-1".into(),
             state: ClaimState::PendingCreate,
             binding: None,
+            pending: None,
         };
         let raw = serde_json::to_string(&claim).unwrap();
         let back: AccountClaim = serde_json::from_str(&raw).unwrap();

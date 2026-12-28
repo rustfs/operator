@@ -47,6 +47,14 @@ use phases::{
 };
 use pool_lifecycle::reconcile_pool_lifecycle;
 
+fn operation_request_id(raw: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::try_parse(raw).ok().filter(|id| {
+        id.get_version_num() == 4
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.to_string() == raw
+    })
+}
+
 #[derive(Snafu, Debug)]
 pub enum Error {
     #[snafu(transparent)]
@@ -120,7 +128,14 @@ pub async fn reconcile_rustfs(tenant: Arc<Tenant>, ctx: Arc<Context>) -> Result<
     )
     .await?;
     summary.set_pod_disruption_budget_requeue_after(budget_requeue);
-    finalize_tenant_status(&ctx, &latest_tenant, summary, tls_plan, pod_cleanup_outcome).await
+    finalize_tenant_status(
+        &ctx,
+        &mut latest_tenant,
+        summary,
+        tls_plan,
+        pod_cleanup_outcome,
+    )
+    .await
 }
 
 async fn context_result<T>(

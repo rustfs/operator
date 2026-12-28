@@ -61,11 +61,7 @@ pub struct StoredCredentials {
     pub access_key: String,
     pub secret_key: String,
     pub secret_name: String,
-    /// True only when *this* call created the Secret; false for a normal
-    /// reload and for the loser of a concurrent create race. Consumed by
-    /// `grant::resolve_password_rotation` to decide whether the RustFS
-    /// password must be (re)issued.
-    pub freshly_created: bool,
+    pub resource_version: String,
 }
 
 pub fn credential_secret_name(grant_name: &str) -> String {
@@ -103,6 +99,19 @@ fn decode_secret_key(secret: &Secret, key: &'static str) -> Result<String, Crede
     })
 }
 
+fn version(secret: &Secret) -> Result<String, CredentialStoreError> {
+    secret
+        .metadata
+        .resource_version
+        .clone()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| CredentialStoreError::MissingKey {
+            namespace: secret.metadata.namespace.clone().unwrap_or_default(),
+            name: secret.metadata.name.clone().unwrap_or_default(),
+            key: "metadata.resourceVersion",
+        })
+}
+
 fn read_stored(secret: &Secret) -> Result<(String, String), CredentialStoreError> {
     let access = decode_secret_key(secret, "accessKeyID")
         .or_else(|_| decode_secret_key(secret, "AWS_ACCESS_KEY_ID"))?;
@@ -123,69 +132,49 @@ pub async fn load_or_create_credentials(
     let secret_name = credential_secret_name(grant_name);
     let api: Api<Secret> = Api::namespaced(kube.clone(), namespace);
 
-    match api.get(&secret_name).await {
-        Ok(existing) => {
-            let (stored_access, secret_key) = read_stored(&existing)?;
-            if stored_access != access_key {
-                return Err(CredentialStoreError::AccessKeyMismatch {
-                    namespace: namespace.to_string(),
-                    name: secret_name,
-                    expected: access_key.to_string(),
-                    found: stored_access,
-                });
-            }
-            Ok(StoredCredentials {
-                access_key: stored_access,
-                secret_key,
-                secret_name,
-                freshly_created: false,
-            })
-        }
+    let stored = match api.get(&secret_name).await {
+        Ok(existing) => existing,
         Err(KubeError::Api(err)) if err.code == 404 => {
             let secret_key = random_secret_key(40);
             match create_credentials(kube, namespace, &secret_name, access_key, &secret_key).await {
-                Ok(()) => Ok(StoredCredentials {
-                    access_key: access_key.to_string(),
-                    secret_key,
-                    secret_name,
-                    freshly_created: true,
-                }),
+                Ok(created) => created,
                 Err(CredentialStoreError::Persist { source, .. }) if matches!(source.as_ref(), KubeError::Api(err) if err.code == 409) =>
                 {
-                    // Lost the create race: reload and return the winner's
-                    // material rather than our own locally-generated one.
-                    let winner = api.get(&secret_name).await.map_err(|source| {
-                        CredentialStoreError::Lookup {
+                    // A concurrent creator won. Use the material and version from that same object.
+                    api.get(&secret_name)
+                        .await
+                        .map_err(|source| CredentialStoreError::Lookup {
                             namespace: namespace.to_string(),
                             name: secret_name.clone(),
                             source: Box::new(source),
-                        }
-                    })?;
-                    let (stored_access, secret_key) = read_stored(&winner)?;
-                    if stored_access != access_key {
-                        return Err(CredentialStoreError::AccessKeyMismatch {
-                            namespace: namespace.to_string(),
-                            name: secret_name,
-                            expected: access_key.to_string(),
-                            found: stored_access,
-                        });
-                    }
-                    Ok(StoredCredentials {
-                        access_key: stored_access,
-                        secret_key,
-                        secret_name,
-                        freshly_created: false,
-                    })
+                        })?
                 }
-                Err(err) => Err(err),
+                Err(err) => return Err(err),
             }
         }
-        Err(source) => Err(CredentialStoreError::Lookup {
+        Err(source) => {
+            return Err(CredentialStoreError::Lookup {
+                namespace: namespace.to_string(),
+                name: secret_name,
+                source: Box::new(source),
+            });
+        }
+    };
+    let (stored_access, secret_key) = read_stored(&stored)?;
+    if stored_access != access_key {
+        return Err(CredentialStoreError::AccessKeyMismatch {
             namespace: namespace.to_string(),
             name: secret_name,
-            source: Box::new(source),
-        }),
+            expected: access_key.to_string(),
+            found: stored_access,
+        });
     }
+    Ok(StoredCredentials {
+        access_key: stored_access,
+        secret_key,
+        secret_name,
+        resource_version: version(&stored)?,
+    })
 }
 
 async fn create_credentials(
@@ -194,7 +183,7 @@ async fn create_credentials(
     secret_name: &str,
     access_key: &str,
     secret_key: &str,
-) -> Result<(), CredentialStoreError> {
+) -> Result<Secret, CredentialStoreError> {
     let api: Api<Secret> = Api::namespaced(kube.clone(), namespace);
     let mut data = std::collections::BTreeMap::new();
     data.insert(
@@ -249,8 +238,7 @@ async fn create_credentials(
             namespace: namespace.to_string(),
             name: secret_name.to_string(),
             source: Box::new(source),
-        })?;
-    Ok(())
+        })
 }
 
 #[cfg(test)]

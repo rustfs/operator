@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Pool identity, observed topology revisions and decommission controls.
-use super::admin_ops::{field, member};
+use super::admin_ops::{field, member, validate_request_id};
 use super::{
     RustfsAdminClient, RustfsClientError, RustfsDriveInfo, RustfsPoolDecommissionInfo,
     RustfsPoolListItem, RustfsServerInfo, RustfsServerProperties, RustfsServerUsage,
@@ -114,19 +114,6 @@ fn pools(pages: Vec<Value>, detailed: bool) -> Result<Vec<RustfsPoolListItem>, R
 }
 
 impl RustfsAdminClient {
-    /// The tenant uses static root credentials without a parent or session.
-    /// Match the V5 receipt namespace across secret rotations.
-    pub fn pool_caller_hash(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
-        digest.update(b"rustfs.admin.v5.operation.caller.v1\0");
-        for field in [self.access_key.as_str(), "", ""] {
-            digest.update((field.len() as u64).to_be_bytes());
-            digest.update(field.as_bytes());
-        }
-        hex::encode(digest.finalize())
-    }
-
     pub async fn list_pools(&self) -> Result<Vec<RustfsPoolListItem>, RustfsClientError> {
         pools(self.pages("pools", None).await?, false)
     }
@@ -150,6 +137,7 @@ impl RustfsAdminClient {
         pool: &RustfsPoolListItem,
         request_id: Uuid,
     ) -> Result<RustfsPoolDecommissionInfo, RustfsClientError> {
+        validate_request_id(request_id)?;
         if pool.snapshot_etag.is_empty() {
             return Err(Invalid);
         }
@@ -169,6 +157,7 @@ impl RustfsAdminClient {
         pool: &RustfsPoolListItem,
         request_id: Uuid,
     ) -> Result<RustfsPoolDecommissionInfo, RustfsClientError> {
+        validate_request_id(request_id)?;
         let record = pool.decommission.as_ref().ok_or(Invalid)?;
         let id = member(&record.name, "decommissions/")?;
         let result = self
