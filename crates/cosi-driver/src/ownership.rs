@@ -85,6 +85,16 @@ pub struct AccessCondition {
     pub access_etag: String,
 }
 
+/// A generated policy create remains pending until its original request is acknowledged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyCreate {
+    pub policy: String,
+    pub document_hash: String,
+    pub caller_hash: String,
+    pub request_id: Uuid,
+}
+
 /// Atomic `{backend_id, account_id}` uniqueness claim. Its existence under
 /// [`account_claim_name`] *is* the ownership proof.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,6 +109,7 @@ pub struct AccountClaim {
     #[serde(default)]
     pub binding: Option<Binding>,
     pub pending: Option<GrantChange>,
+    pub pending_policy: Option<PolicyCreate>,
 }
 
 /// `grant_name -> account_id` pointer, enabling idempotent resume of a COSI
@@ -358,6 +369,7 @@ impl OwnershipStore {
             state: ClaimState::PendingCreate,
             binding: None,
             pending: None,
+            pending_policy: None,
         };
 
         let claim = if self.try_create(&claim_name, &fresh).await? {
@@ -416,6 +428,22 @@ impl OwnershipStore {
     ) -> Result<AccountClaim, OwnershipError> {
         let mut next = previous.clone();
         next.pending = Some(pending);
+        self.replace_object(
+            &account_claim_name(&next.backend_id, &next.account_id),
+            previous,
+            &next,
+        )
+        .await?;
+        Ok(next)
+    }
+
+    pub async fn save_policy_create(
+        &self,
+        previous: &AccountClaim,
+        pending: Option<PolicyCreate>,
+    ) -> Result<AccountClaim, OwnershipError> {
+        let mut next = previous.clone();
+        next.pending_policy = pending;
         self.replace_object(
             &account_claim_name(&next.backend_id, &next.account_id),
             previous,
@@ -573,6 +601,7 @@ mod tests {
             state,
             binding: None,
             pending: None,
+            pending_policy: None,
         }
     }
 
@@ -637,6 +666,7 @@ mod tests {
             state: ClaimState::PendingCreate,
             binding: None,
             pending: None,
+            pending_policy: None,
         };
         let raw = serde_json::to_string(&claim).unwrap();
         let back: AccountClaim = serde_json::from_str(&raw).unwrap();

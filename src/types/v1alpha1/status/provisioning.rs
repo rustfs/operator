@@ -27,7 +27,7 @@ pub struct ProvisioningStatus {
     pub phase: Option<ProvisioningPhase>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub policies: Vec<ProvisioningItemStatus>,
+    pub policies: Vec<ProvisioningPolicyStatus>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<ProvisioningUserStatus>,
@@ -74,6 +74,55 @@ pub enum BucketVersioningStatus {
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, JsonSchema, ToSchema, PartialEq, Eq)]
+pub enum ProvisioningPolicyAction {
+    Create,
+    Update,
+}
+
+/// Original policy request and precondition retained until publication is confirmed.
+#[derive(Deserialize, Serialize, Clone, Debug, JsonSchema, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisioningPolicyChange {
+    pub action: ProvisioningPolicyAction,
+    pub request_id: String,
+    pub policy_name: String,
+    pub tenant_uid: String,
+    pub caller_hash: String,
+    pub document_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, JsonSchema, ToSchema, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisioningPolicyStatus {
+    #[serde(flatten)]
+    pub item: ProvisioningItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<ProvisioningPolicyChange>,
+}
+
+impl Deref for ProvisioningPolicyStatus {
+    type Target = ProvisioningItemStatus;
+
+    fn deref(&self) -> &Self::Target {
+        &self.item
+    }
+}
+
+impl DerefMut for ProvisioningPolicyStatus {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.item
+    }
+}
+
+impl AsRef<ProvisioningItemStatus> for ProvisioningPolicyStatus {
+    fn as_ref(&self) -> &ProvisioningItemStatus {
+        &self.item
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, JsonSchema, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub enum ProvisioningUserOwnershipState {
     PendingCreate,
@@ -113,6 +162,9 @@ pub struct ProvisioningUserOwnershipStatus {
     pub tenant_uid: String,
     pub user_name: String,
     pub access_key_hash: String,
+    /// Principal revision confirmed by the original create or reset receipt and a matching read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<ProvisioningUserChange>,
 }

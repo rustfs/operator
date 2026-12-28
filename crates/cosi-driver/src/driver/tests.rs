@@ -116,8 +116,10 @@ async fn listener_fixture(management: bool) -> (String, Calls, tokio::task::Join
     let expected_host = host.clone();
     let (sender, receiver) = mpsc::unbounded_channel();
     let users = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+    let policies = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
     let router = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body:axum::body::Bytes| {
         let users=users.clone();
+        let policies=policies.clone();
         let sender = sender.clone();
         let expected_host = expected_host.clone();
         async move {
@@ -165,7 +167,19 @@ async fn listener_fixture(management: bool) -> (String, Calls, tokio::task::Join
                 }else{(StatusCode::NOT_FOUND,json!({"error":{"code":404,"status":"NOT_FOUND","details":[{"domain":"admin.rustfs.com","reason":"NOT_FOUND"}]}}))}
             }else if path=="/rustfs/admin/v5/policies"{
                 let id=uri.query().unwrap().split('&').find_map(|p|p.strip_prefix("policyId=")).unwrap();
-                (StatusCode::OK,json!({"name":format!("policies/{id}")}))
+                assert_eq!(method,Method::POST);
+                let request:Value=serde_json::from_slice(&body).unwrap();
+                let mut policy=json!({"name":format!("policies/{id}"),"etag":"policy-rev","builtIn":false});
+                let receipt=policy.clone();
+                policy["document"]=request["document"].clone();
+                assert!(policies.lock().unwrap().insert(id.to_owned(),policy).is_none());
+                (StatusCode::OK,receipt)
+            }else if let Some(id)=path.strip_prefix("/rustfs/admin/v5/policies/") {
+                assert_eq!(method,Method::GET);
+                match policies.lock().unwrap().get(id).cloned(){
+                    Some(policy)=>(StatusCode::OK,policy),
+                    None=>(StatusCode::NOT_FOUND,json!({"error":{"status":"NOT_FOUND"}}))
+                }
             }else{(StatusCode::NOT_FOUND,json!({"error":{"status":"NOT_FOUND"}}))};
             (status,axum::Json(body))
         }
@@ -313,18 +327,19 @@ async fn routes_cosi_operations_after_management_cutover() {
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/policies"),
+            (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/users/ba-legacy:setAccess"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
-            (Method::POST, "/rustfs/admin/v5/policies"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::POST, "/rustfs/admin/v5/users"),
             (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-new"),
             (Method::POST, "/rustfs/admin/v5/policies"),
+            (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-new"),
             (Method::POST, "/rustfs/admin/v5/users/ba-new:setAccess"),
             (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
@@ -428,21 +443,27 @@ async fn revoke_rejects_changed_grants_hidden_sections_and_unconfirmed_deletes()
 
 #[tokio::test]
 async fn grant_recovery_reuses_the_same_request_and_credential_revision() {
-    exercise_grant_recovery(false).await;
+    exercise_grant_recovery(false, false).await;
 }
 
 #[tokio::test]
-async fn committed_grant_replays_receipts_and_observes_completed_revoke_steps() {
-    exercise_grant_recovery(true).await;
+async fn committed_grant_and_revocation_must_replay_publication_receipts() {
+    exercise_grant_recovery(true, false).await;
 }
 
-async fn exercise_grant_recovery(commit_before_disconnect: bool) {
+#[tokio::test]
+async fn generated_policy_publication_must_be_confirmed_before_granting_access() {
+    exercise_grant_recovery(true, true).await;
+}
+
+async fn exercise_grant_recovery(commit_before_disconnect: bool, generated: bool) {
     use k8s_openapi::api::core::v1::Secret;
     use kube::{Api, api::DeleteParams};
     use rustfs_admin::RustfsAdminClient;
     #[derive(Default)]
     struct State {
         user: Option<Value>,
+        policy: Option<Value>,
         writes: HashMap<&'static str, Vec<(String, String)>>,
         receipts: HashMap<String, Value>,
     }
@@ -453,6 +474,12 @@ async fn exercise_grant_recovery(commit_before_disconnect: bool) {
         async move {
             let mut state = shared.lock().unwrap();
             let path = uri.path();
+            if path.ends_with("/policies/cosi-pol-ba-retry") {
+                return match &state.policy {
+                    Some(policy) => (StatusCode::OK, axum::Json(policy.clone())),
+                    None => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+                };
+            }
             if path.ends_with("/policies/readonly") {
                 return (StatusCode::OK, axum::Json(json!({"name":"policies/readonly","document":{}})));
             }
@@ -467,6 +494,7 @@ async fn exercise_grant_recovery(commit_before_disconnect: bool) {
                 .find_map(|item|item.strip_prefix(key)).unwrap_or_default();
             let action = if method == Method::DELETE {"delete"}
                 else if path.ends_with("/users") {"create"}
+                else if path.ends_with("/policies") {"policy"}
                 else if path.ends_with(":resetSecret") {"reset"}
                 else if change["policies"] == json!([]) {"detach"}
                 else {"attach"};
@@ -481,6 +509,14 @@ async fn exercise_grant_recovery(commit_before_disconnect: bool) {
                 return (StatusCode::OK, axum::Json(receipt.clone()));
             }
             let reply = match action {
+                "policy" => {
+                    assert!(state.policy.is_none(), "a new request must not overwrite the first create");
+                    let mut policy = json!({"name":"policies/cosi-pol-ba-retry","etag":"created-policy","builtIn":false});
+                    let receipt = policy.clone();
+                    policy["document"] = change["document"].clone();
+                    state.policy = Some(policy);
+                    receipt
+                }
                 "create" => {
                     let user = json!({"name":"users/ba-retry","accessKey":"ba-retry","etag":"created","accessEtag":"initial","policies":[],"policyStatus":{"state":"AVAILABLE"},"groupStatus":{"state":"AVAILABLE"},"groupNames":[],"keyStatus":{"state":"AVAILABLE"},"serviceAccountCount":"0"});
                     state.user = Some(user.clone());
@@ -506,8 +542,8 @@ async fn exercise_grant_recovery(commit_before_disconnect: bool) {
                 }
                 _ => unreachable!(),
             };
+            state.receipts.insert(request_id.to_owned(), reply.clone());
             if commit_before_disconnect {
-                state.receipts.insert(request_id.to_owned(), reply);
                 return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})));
             }
             (StatusCode::OK, axum::Json(reply))
@@ -517,8 +553,8 @@ async fn exercise_grant_recovery(commit_before_disconnect: bool) {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = RustfsAdminClient::new_with_base_url(&origin, "fixture-access", "fixture-secret");
-    let values = HashMap::from([
-        ("endpoint".into(), origin),
+    let mut values = HashMap::from([
+        ("endpoint".into(), origin.clone()),
         (
             "objectStoreUserSecretName".into(),
             "backend-credentials".into(),
@@ -529,11 +565,36 @@ async fn exercise_grant_recovery(commit_before_disconnect: bool) {
         ),
         ("policy".into(), "readonly".into()),
     ]);
+    if generated {
+        values.remove("policy");
+    }
     let kube = kube_fixture(&values);
     let params = BackendParameters::from_map(&values).unwrap();
     let grant = || grant::grant_bucket_access(&kube, &client, &params, "ba-retry", "photos");
     assert!(grant().await.is_err());
     assert!(grant().await.is_err());
+    if generated {
+        let other = RustfsAdminClient::new_with_base_url(&origin, "other-access", "fixture-secret");
+        assert!(
+            grant::grant_bucket_access(&kube, &other, &params, "ba-retry", "photos")
+                .await
+                .is_err()
+        );
+        assert!(
+            grant::grant_bucket_access(&kube, &client, &params, "ba-retry", "another-bucket")
+                .await
+                .is_err()
+        );
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.writes["policy"].len(), 1);
+            assert!(!state.writes.contains_key("attach"));
+        }
+        assert!(grant().await.is_err());
+        let state = state.lock().unwrap();
+        assert_eq!(state.writes["policy"].len(), 2);
+        assert_eq!(state.writes["policy"][0], state.writes["policy"][1]);
+    }
     let first = grant().await.unwrap();
     let secrets: Api<Secret> = Api::namespaced(kube.clone(), "cosi-system");
     secrets
@@ -549,14 +610,19 @@ async fn exercise_grant_recovery(commit_before_disconnect: bool) {
     revoke().await.unwrap();
     let observed = state.lock().unwrap();
     let mut ids = std::collections::BTreeSet::new();
-    for op in ["create", "attach", "reset", "detach", "delete"] {
+    let mut actions = vec!["create", "attach", "reset", "detach", "delete"];
+    if generated {
+        actions.push("policy");
+    }
+    for op in actions {
         let calls = &observed.writes[op];
-        if commit_before_disconnect && matches!(op, "detach" | "delete") {
-            assert_eq!(calls.len(), 1, "{op}");
+        let expected = if !commit_before_disconnect && op == "detach" {
+            3
         } else {
-            assert_eq!(calls.len(), 2, "{op}");
-            assert_eq!(calls[0], calls[1], "{op}");
-        }
+            2
+        };
+        assert_eq!(calls.len(), expected, "{op}");
+        assert!(calls.iter().all(|request| request == &calls[0]), "{op}");
         let id = uuid::Uuid::parse_str(&calls[0].0).unwrap();
         assert_eq!(id.get_version_num(), 4);
         assert_eq!(id.get_variant(), uuid::Variant::RFC4122);

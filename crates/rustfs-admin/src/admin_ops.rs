@@ -16,8 +16,8 @@
 
 use super::helpers::{build_canonical_query, uri_encode};
 use super::{
-    ADMIN, JSON_CONTENT_TYPE, RustfsAdminClient, RustfsClientError, RustfsTier, RustfsTierConfig,
-    RustfsUserInfo,
+    ADMIN, JSON_CONTENT_TYPE, RustfsAdminClient, RustfsClientError, RustfsPolicySnapshot,
+    RustfsTier, RustfsTierConfig, RustfsUserInfo, normalize_canned_policy_document,
 };
 use RustfsClientError::ParseResponseFailed as Invalid;
 use serde_json::{Value, json};
@@ -147,28 +147,71 @@ impl RustfsAdminClient {
         Ok(self.policy(id).await?["document"].to_string())
     }
 
-    pub async fn add_canned_policy(&self, id: &str, raw: &str) -> Result<(), RustfsClientError> {
+    pub async fn get_canned_policy_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<RustfsPolicySnapshot, RustfsClientError> {
+        let policy = self.policy(id).await?;
+        Ok(RustfsPolicySnapshot {
+            document: normalize_canned_policy_document(&policy["document"].to_string())
+                .map_err(|_| RustfsClientError::InvalidPolicyDocument)?,
+            etag: field(&policy, "etag").ok().map(str::to_owned),
+        })
+    }
+
+    /// Apply the caller's original decision. Absence only permits creation and
+    /// an observed policy only permits replacing its exact revision.
+    pub async fn write_canned_policy(
+        &self,
+        id: &str,
+        raw: &str,
+        observed: Option<&RustfsPolicySnapshot>,
+    ) -> Result<RustfsPolicySnapshot, RustfsClientError> {
+        let etag = observed
+            .map(|policy| {
+                policy
+                    .etag
+                    .as_deref()
+                    .ok_or(RustfsClientError::PolicyRevisionMismatch)
+            })
+            .transpose()?;
+        self.write_canned_policy_with_id(id, raw, etag, Uuid::new_v4())
+            .await
+    }
+
+    /// Replay the original POST or PATCH so a partially published revision
+    /// can finish propagation before the controller records it as applied.
+    pub async fn write_canned_policy_with_id(
+        &self,
+        id: &str,
+        raw: &str,
+        etag: Option<&str>,
+        request_id: Uuid,
+    ) -> Result<RustfsPolicySnapshot, RustfsClientError> {
+        validate_request_id(request_id)?;
         let path = policy_path(id)?;
         let document = serde_json::from_str::<Value>(raw)
             .ok()
             .filter(Value::is_object)
             .ok_or(RustfsClientError::InvalidPolicyDocument)?;
-        let request = Uuid::new_v4().to_string();
-        let written = match self.policy(id).await {
-            Ok(current) => {
-                if current["document"] == document {
-                    return Ok(());
+        let desired = normalize_canned_policy_document(raw)
+            .map_err(|_| RustfsClientError::InvalidPolicyDocument)?;
+        let request = request_id.to_string();
+        let name = format!("policies/{id}");
+        let written = match etag {
+            Some(etag) => {
+                if etag.trim().is_empty() {
+                    return Err(RustfsClientError::PolicyRevisionMismatch);
                 }
-                let etag = field(&current, "etag")?;
                 self.admin_json(
                     "PATCH",
                     &path,
                     &[("updateMask", "document"), ("requestId", &request)],
-                    Some(json!({"name":current["name"],"etag":etag,"document":document})),
+                    Some(json!({"name":name,"etag":etag,"document":document})),
                 )
                 .await?
             }
-            Err(err) if err.is_not_found() => {
+            None => {
                 self.admin_json(
                     "POST",
                     "policies",
@@ -177,17 +220,48 @@ impl RustfsAdminClient {
                 )
                 .await?
             }
-            Err(err) => return Err(err),
         };
-        if written["name"] != format!("policies/{id}") {
+        if written["name"] != name || written["builtIn"] != false {
             return Err(Invalid);
         }
-        Ok(())
+        let etag = field(&written, "etag")?;
+        let confirmed = self.get_canned_policy_snapshot(id).await?;
+        if confirmed.etag.as_deref() != Some(etag) || confirmed.document != desired {
+            return Err(RustfsClientError::PolicyRevisionMismatch);
+        }
+        Ok(confirmed)
+    }
+
+    /// Direct administrative upsert. Reconcilers that already checked ownership
+    /// must pass that original snapshot to write_canned_policy.
+    pub async fn add_canned_policy(&self, id: &str, raw: &str) -> Result<(), RustfsClientError> {
+        let desired = normalize_canned_policy_document(raw)
+            .map_err(|_| RustfsClientError::InvalidPolicyDocument)?;
+        let observed = match self.get_canned_policy_snapshot(id).await {
+            Ok(current) if current.document == desired => return Ok(()),
+            Ok(current) => Some(current),
+            Err(err) if err.is_not_found() => None,
+            Err(err) => return Err(err),
+        };
+        self.write_canned_policy(id, raw, observed.as_ref())
+            .await
+            .map(drop)
     }
 
     pub async fn list_canned_policies(
         &self,
     ) -> Result<BTreeMap<String, String>, RustfsClientError> {
+        Ok(self
+            .list_canned_policy_snapshots()
+            .await?
+            .into_iter()
+            .map(|(name, policy)| (name, policy.document))
+            .collect())
+    }
+
+    pub async fn list_canned_policy_snapshots(
+        &self,
+    ) -> Result<BTreeMap<String, RustfsPolicySnapshot>, RustfsClientError> {
         let mut result = BTreeMap::new();
         for page in self.pages("policies", None).await? {
             for row in page["policies"].as_array().ok_or(Invalid)? {
@@ -195,7 +269,7 @@ impl RustfsAdminClient {
                 if result.contains_key(id) {
                     return Err(Invalid);
                 }
-                result.insert(id.to_owned(), self.get_canned_policy(id).await?);
+                result.insert(id.to_owned(), self.get_canned_policy_snapshot(id).await?);
             }
         }
         Ok(result)
@@ -412,8 +486,8 @@ impl RustfsAdminClient {
         Ok(Some(info))
     }
 
-    /// Use only the saved grant revision. A retry after a lost detach receipt
-    /// can proceed with an empty binding on the same principal, never a replacement.
+    /// One-shot cleanup for a known principal. Controllers with durable
+    /// revocation requests must use revoke_grant_with_ids.
     pub async fn revoke_grant(
         &self,
         id: &str,
@@ -421,15 +495,8 @@ impl RustfsAdminClient {
         user_etag: &str,
         access_etag: &str,
     ) -> Result<(), RustfsClientError> {
-        self.revoke_grant_with_ids(
-            id,
-            policy,
-            user_etag,
-            access_etag,
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        )
-        .await
+        self.revoke_grant_inner(id, policy, user_etag, access_etag, None)
+            .await
     }
 
     pub async fn revoke_grant_with_ids(
@@ -446,31 +513,57 @@ impl RustfsAdminClient {
         if detach_id == delete_id {
             return Err(Invalid);
         }
-        let Some(mut user) = self.grant_user(id).await? else {
-            return Ok(());
-        };
-        if user.etag.as_deref() != Some(user_etag) {
+        self.revoke_grant_inner(
+            id,
+            policy,
+            user_etag,
+            access_etag,
+            Some((detach_id, delete_id)),
+        )
+        .await
+    }
+
+    async fn revoke_grant_inner(
+        &self,
+        id: &str,
+        policy: &str,
+        user_etag: &str,
+        access_etag: &str,
+        requests: Option<(Uuid, Uuid)>,
+    ) -> Result<(), RustfsClientError> {
+        if user_etag.trim().is_empty() || access_etag.trim().is_empty() || !valid_id(policy) {
             return Err(Invalid);
         }
-        if !user.policy_names.is_empty() {
-            if user.policy_names != [policy] || user.access_etag.as_deref() != Some(access_etag) {
-                return Err(Invalid);
-            }
-            let next = self
-                .set_user_access_with_id(id, &[], user_etag, access_etag, detach_id)
-                .await?;
-            user = self.grant_user(id).await?.ok_or(Invalid)?;
+        let (detach_id, delete_id) = requests.unwrap_or_else(|| (Uuid::new_v4(), Uuid::new_v4()));
+        if let Some(user) = self.grant_user(id).await? {
+            let bound = !user.policy_names.is_empty();
             if user.etag.as_deref() != Some(user_etag)
-                || !user.policy_names.is_empty()
-                || user.access_etag.as_deref() != Some(&next)
+                || (bound
+                    && (user.policy_names != [policy]
+                        || user.access_etag.as_deref() != Some(access_etag)))
             {
                 return Err(Invalid);
             }
+            // A locally visible detach is not a publication receipt. Replay
+            // only the durable request, against the original access revision.
+            if bound || requests.is_some() {
+                let next = self
+                    .set_user_access_with_id(id, &[], user_etag, access_etag, detach_id)
+                    .await?;
+                let current = self.grant_user(id).await?.ok_or(Invalid)?;
+                if current.etag.as_deref() != Some(user_etag)
+                    || !current.policy_names.is_empty()
+                    || current.access_etag.as_deref() != Some(&next)
+                {
+                    return Err(Invalid);
+                }
+            }
+        } else if requests.is_none() {
+            return Ok(());
         }
-        let query = build_canonical_query(&[
-            ("etag", user.etag.as_deref().ok_or(Invalid)?),
-            ("requestId", &delete_id.to_string()),
-        ]);
+        // A local 404 may follow a delete whose acknowledgement was lost.
+        let query =
+            build_canonical_query(&[("etag", user_etag), ("requestId", &delete_id.to_string())]);
         let response = self
             .send_admin_response(
                 "DELETE",
