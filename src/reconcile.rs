@@ -64,7 +64,7 @@ pub enum Error {
 
 pub async fn reconcile_rustfs(tenant: Arc<Tenant>, ctx: Arc<Context>) -> Result<Action, Error> {
     let ns = tenant.namespace()?;
-    let latest_tenant = ctx.get::<Tenant>(&tenant.name(), &ns).await?;
+    let mut latest_tenant = ctx.get::<Tenant>(&tenant.name(), &ns).await?;
 
     let cleanup_result = cleanup_legacy_tenant_rbac(&ctx, &latest_tenant, &ns).await;
 
@@ -84,9 +84,7 @@ pub async fn reconcile_rustfs(tenant: Arc<Tenant>, ctx: Arc<Context>) -> Result<
     context_result(cleanup_result, &ctx, &latest_tenant).await?;
     context_result(workload_identity_result, &ctx, &latest_tenant).await?;
 
-    if should_mark_reconcile_started(&latest_tenant) {
-        patch_reconcile_started(&ctx, &latest_tenant).await;
-    }
+    patch_reconcile_started(&ctx, &mut latest_tenant).await?;
 
     validate_tenant_prerequisites(&ctx, &latest_tenant).await?;
     let tls_plan = tls::reconcile_tls(&ctx, &latest_tenant, &ns).await?;
@@ -222,7 +220,7 @@ async fn patch_status_error(ctx: &Context, tenant: &Tenant, status_error: &Statu
     }
 }
 
-async fn patch_reconcile_started(ctx: &Context, tenant: &Tenant) {
+async fn patch_reconcile_started(ctx: &Context, tenant: &mut Tenant) -> Result<(), Error> {
     if !should_mark_reconcile_started(tenant) {
         debug!(
             tenant = %tenant.name(),
@@ -231,7 +229,7 @@ async fn patch_reconcile_started(ctx: &Context, tenant: &Tenant) {
             observed_generation = ?tenant.status.as_ref().and_then(|status| status.observed_generation),
             "skipping ReconcileStarted status patch because observed generation is current"
         );
-        return;
+        return Ok(());
     }
 
     let mut builder = StatusBuilder::from_tenant(tenant);
@@ -247,7 +245,9 @@ async fn patch_reconcile_started(ctx: &Context, tenant: &Tenant) {
     );
 
     match ctx.patch_status_if_changed(tenant, status).await {
-        Ok(Some(_)) => {
+        Ok(Some(updated)) => {
+            // Keep the new version for subsequent conditional status writes.
+            *tenant = updated;
             info!(
                 tenant = %tenant.name(),
                 namespace = ?tenant.namespace(),
@@ -277,8 +277,10 @@ async fn patch_reconcile_started(ctx: &Context, tenant: &Tenant) {
                     &status_patch_error.safe_message,
                 )
                 .await;
+            return Err(error.into());
         }
     }
+    Ok(())
 }
 
 fn should_mark_reconcile_started(tenant: &Tenant) -> bool {
@@ -1475,6 +1477,39 @@ mod tests {
 
         assert!(pod_matches_policy_controller_kind(&pod, &P::ForceDelete));
         assert!(!object_owned_by_tenant(&pod.metadata, &tenant));
+    }
+
+    #[tokio::test]
+    async fn reconcile_started_advances_the_version_for_the_next_status_patch() {
+        use http_body_util::BodyExt;
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        tenant.metadata.generation = Some(3);
+        tenant.metadata.resource_version = Some("41".into());
+        tenant.status = None;
+        let response = serde_json::to_value(&tenant).unwrap();
+        let (tx, mut versions) = tokio::sync::mpsc::unbounded_channel();
+        let service = service_fn(move |request: Request<Body>| {
+            let mut response = response.clone();
+            let tx = tx.clone();
+            async move {
+                assert_eq!(request.method(), Method::PATCH);
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let patch: Value = serde_json::from_slice(&body).unwrap();
+                tx.send(patch["metadata"]["resourceVersion"].clone())
+                    .unwrap();
+                response["metadata"]["resourceVersion"] = json!("42");
+                response["status"] = patch["status"].clone();
+                Ok::<_, Infallible>(kube_response(StatusCode::OK, response))
+            }
+        });
+        let ctx = Context::new(Client::new(service, "default"));
+        super::patch_reconcile_started(&ctx, &mut tenant)
+            .await
+            .unwrap();
+        ctx.update_status(&tenant, Status::default()).await.unwrap();
+        assert_eq!(versions.try_recv().unwrap(), "41");
+        assert_eq!(versions.try_recv().unwrap(), "42");
+        assert!(versions.try_recv().is_err());
     }
 
     #[test]

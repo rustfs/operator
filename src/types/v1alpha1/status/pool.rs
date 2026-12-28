@@ -118,7 +118,27 @@ pub enum PoolLifecycleState {
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct PoolDecommissionBinding {
+    pub action: crate::types::v1alpha1::pool_lifecycle::DecommissionAction,
+    pub wire_request_id: String,
+    pub caller_hash: String,
+    pub pool_name: String,
+    pub snapshot_etag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stateful_set_uid: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, KubeSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct PoolDecommissionStatus {
+    /// Immutable V5 request and resource identities persisted before each mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<PoolDecommissionBinding>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 
@@ -139,6 +159,9 @@ pub struct PoolDecommissionStatus {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_etag: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<PoolDecommissionProgress>,

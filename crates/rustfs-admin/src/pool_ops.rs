@@ -114,6 +114,19 @@ fn pools(pages: Vec<Value>, detailed: bool) -> Result<Vec<RustfsPoolListItem>, R
 }
 
 impl RustfsAdminClient {
+    /// The tenant uses static root credentials without a parent or session.
+    /// Match the V5 receipt namespace across secret rotations.
+    pub fn pool_caller_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"rustfs.admin.v5.operation.caller.v1\0");
+        for field in [self.access_key.as_str(), "", ""] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        hex::encode(digest.finalize())
+    }
+
     pub async fn list_pools(&self) -> Result<Vec<RustfsPoolListItem>, RustfsClientError> {
         pools(self.pages("pools", None).await?, false)
     }
@@ -135,7 +148,8 @@ impl RustfsAdminClient {
     pub async fn start_pool_decommission(
         &self,
         pool: &RustfsPoolListItem,
-    ) -> Result<(), RustfsClientError> {
+        request_id: Uuid,
+    ) -> Result<RustfsPoolDecommissionInfo, RustfsClientError> {
         if pool.snapshot_etag.is_empty() {
             return Err(Invalid);
         }
@@ -143,18 +157,18 @@ impl RustfsAdminClient {
             .admin_json(
                 "POST",
                 "decommissions",
-                &[("requestId", &Uuid::new_v4().to_string())],
+                &[("requestId", &request_id.to_string())],
                 Some(json!({"pools":[pool.name],"etag":pool.snapshot_etag})),
             )
             .await?;
-        decommission(&result, &pool.name)?;
-        Ok(())
+        decommission(&result, &pool.name)
     }
 
     pub async fn cancel_pool_decommission(
         &self,
         pool: &RustfsPoolListItem,
-    ) -> Result<(), RustfsClientError> {
+        request_id: Uuid,
+    ) -> Result<RustfsPoolDecommissionInfo, RustfsClientError> {
         let record = pool.decommission.as_ref().ok_or(Invalid)?;
         let id = member(&record.name, "decommissions/")?;
         let result = self
@@ -162,13 +176,14 @@ impl RustfsAdminClient {
                 "POST",
                 &format!("decommissions/{}:cancel", super::helpers::uri_encode(id)),
                 &[],
-                Some(json!({"etag":record.etag,"requestId":Uuid::new_v4().to_string()})),
+                Some(json!({"etag":record.etag,"requestId":request_id.to_string()})),
             )
             .await?;
-        if decommission(&result, &pool.name)?.name != record.name {
+        let run = decommission(&result, &pool.name)?;
+        if run.name != record.name {
             return Err(Invalid);
         }
-        Ok(())
+        Ok(run)
     }
 
     pub async fn server_info(&self) -> Result<RustfsServerInfo, RustfsClientError> {

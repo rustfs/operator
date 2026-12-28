@@ -28,6 +28,7 @@ pub fn create_test_tenant(
             name: Some("test-tenant".to_string()),
             namespace: Some("default".to_string()),
             uid: Some("test-uid-123".to_string()),
+            resource_version: Some("1".to_string()),
             ..Default::default()
         },
         spec: TenantSpec {

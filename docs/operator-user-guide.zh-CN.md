@@ -1120,6 +1120,12 @@ spec:
         reason: "capacity migrated to pool-new"
 ```
 
+升级控制器前先应用新的 Tenant CRD。退役请求通过无头 Service 的 DNS 直连目标池序号为 0 的 Pod，使用管理端口 9001。请确保网络策略允许访问，启用 TLS 时证书需覆盖该 Pod 的 DNS 名称。
+
+重试时保持 `requestId` 不变。控制器会先将 V5 请求 ID 和池版本写入 `status.pools[].decommission.binding`，再提交变更。请等到 `binding.runName` 出现后再取消。已提交的操作缺失绑定、池或账号身份变化、无法确认退役任务时，控制器会暂停自动恢复。请先核对 RustFS 和已记录的状态，再决定是否发起新请求。不要修改绑定来强制清理。
+
+删除 StatefulSet 前，控制器会再次核对已完成的任务及其 ETag，并使用已记录的 StatefulSet UID 和最新的 Kubernetes 资源版本作为删除条件。PVC 会保留。请求被明确拒绝后，请先排查原因，再使用新的请求 ID。
+
 Pool 生命周期操作需要谨慎执行。操作前应确认备份，并验证 RustFS 层面的 decommission 行为。
 
 ## 8. Operator Console

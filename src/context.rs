@@ -30,7 +30,6 @@ use snafu::futures::TryFutureExt;
 use std::fmt::Debug;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
-use tracing::info;
 
 #[derive(Debug, Snafu)]
 #[snafu(display("Kubernetes StatefulSet apply error: {}", source))]
@@ -589,33 +588,22 @@ impl Context {
         let api: Api<Tenant> = Api::namespaced(self.client.clone(), &namespace);
         let name = resource.name();
 
-        // Create a JSON merge patch for the status
+        // A stale reconcile must never overwrite a prepared decommission request
+        // or restore a superseded run. Pools are replaced as a single JSON array.
+        let version = resource
+            .metadata
+            .resource_version
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| types::error::Error::InternalError {
+                msg: "cannot update Tenant status without a resourceVersion".into(),
+            })?;
         let status_patch = serde_json::json!({
-            "status": status
+            "metadata": { "resourceVersion": version },
+            "status": status,
         });
 
-        // Try to patch the status
-        match api
-            .patch_status(
-                &name,
-                &PatchParams::default(),
-                &Patch::Merge(status_patch.clone()),
-            )
-            .context(KubeSnafu)
-            .await
-        {
-            Ok(t) => return Ok(t),
-            Err(error) => {
-                info!(
-                    tenant = %name,
-                    namespace = %namespace,
-                    %error,
-                    "status update failed; retrying status patch"
-                );
-            }
-        }
-
-        // Retry with the same patch
+        // Re-read the Tenant on the next reconcile after an uncertain write or conflict.
         api.patch_status(&name, &PatchParams::default(), &Patch::Merge(status_patch))
             .context(KubeSnafu)
             .await
