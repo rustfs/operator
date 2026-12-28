@@ -26,6 +26,10 @@ mod core_ops;
 #[path = "helpers.rs"]
 mod helpers;
 pub use helpers::redact_sensitive_pairs;
+mod policy;
+pub use policy::{
+    RustfsPolicySnapshot, normalize_canned_policy_document, normalize_policy_document,
+};
 /// pool_ops: pool lifecycle and status operations.
 #[path = "pool_ops.rs"]
 mod pool_ops;
@@ -233,6 +237,7 @@ pub enum RustfsClientError {
     InvalidPolicyName,
     InvalidTierName,
     InvalidPolicyDocument,
+    PolicyRevisionMismatch,
     TenantTlsRequired,
     TenantTlsNotReady,
     TenantTlsClientCertificateRequired,
@@ -275,6 +280,10 @@ impl std::fmt::Display for RustfsClientError {
             Self::InvalidPolicyName => write!(f, "invalid policy name"),
             Self::InvalidTierName => write!(f, "invalid tier name"),
             Self::InvalidPolicyDocument => write!(f, "failed to parse canned policy response"),
+            Self::PolicyRevisionMismatch => write!(
+                f,
+                "RustFS policy does not match the confirmed revision and document"
+            ),
             Self::TenantTlsRequired => write!(f, "STS requires a TLS-enabled tenant"),
             Self::TenantTlsNotReady => write!(f, "tenant TLS status is not ready"),
             Self::TenantTlsClientCertificateRequired => {
@@ -325,9 +334,10 @@ impl RustfsClientError {
         matches!(self, Self::UnexpectedStatus { status, .. } if *status == StatusCode::NOT_FOUND)
     }
 
-    /// Whether RustFS answered HTTP 409, e.g. a tier whose remote prefix already holds objects.
+    /// Whether a write conflicted with the observed state.
     pub fn is_conflict(&self) -> bool {
-        matches!(self, Self::UnexpectedStatus { status, .. } if *status == StatusCode::CONFLICT)
+        matches!(self, Self::PolicyRevisionMismatch)
+            || matches!(self, Self::UnexpectedStatus { status, .. } if *status == StatusCode::CONFLICT)
     }
 
     /// Network, timeout, and retryable upstream failures. Permanent configuration and
@@ -353,6 +363,7 @@ impl RustfsClientError {
             | Self::InvalidPolicyName
             | Self::InvalidTierName
             | Self::InvalidPolicyDocument
+            | Self::PolicyRevisionMismatch
             | Self::TenantTlsRequired
             | Self::TenantTlsClientCertificateRequired
             | Self::MissingTenantTlsCaKey { .. }

@@ -4244,6 +4244,36 @@ spec:
                         observedSecretResourceVersion:
                           nullable: true
                           type: string
+                        pending:
+                          description: Original policy request and precondition retained until publication is confirmed.
+                          nullable: true
+                          properties:
+                            action:
+                              enum:
+                              - Create
+                              - Update
+                              type: string
+                            callerHash:
+                              type: string
+                            documentHash:
+                              type: string
+                            etag:
+                              nullable: true
+                              type: string
+                            policyName:
+                              type: string
+                            requestId:
+                              type: string
+                            tenantUid:
+                              type: string
+                          required:
+                          - action
+                          - callerHash
+                          - documentHash
+                          - policyName
+                          - requestId
+                          - tenantUid
+                          type: object
                         policies:
                           items:
                             type: string
@@ -4396,6 +4426,10 @@ spec:
                               - secretName
                               - secretResourceVersion
                               type: object
+                            principalEtag:
+                              description: Principal revision confirmed by the original create or reset receipt and a matching read.
+                              nullable: true
+                              type: string
                             state:
                               enum:
                               - PendingCreate

@@ -26,7 +26,7 @@ use crate::credentials::{
     CredentialStoreError, access_key_hash, credential_secret_name, load_or_create_credentials,
 };
 use crate::ownership::{
-    AccessCondition, Binding, ClaimState, GrantChange, OwnershipError, OwnershipStore,
+    AccessCondition, Binding, ClaimState, GrantChange, OwnershipError, OwnershipStore, PolicyCreate,
 };
 use crate::parameters::{self, BackendParameters, bucket_policy_document_for, grant_policy_name};
 
@@ -48,6 +48,8 @@ pub enum GrantError {
     },
     #[snafu(display("external policy `{policy}` does not exist"))]
     MissingExternalPolicy { policy: String },
+    #[snafu(display("generated policy `{policy}` conflicts with a different document"))]
+    GeneratedPolicyConflict { policy: String },
 }
 
 impl GrantError {
@@ -56,6 +58,7 @@ impl GrantError {
         matches!(
             self,
             Self::OrphanUserConflict { .. }
+                | Self::GeneratedPolicyConflict { .. }
                 | Self::Ownership {
                     source: OwnershipError::AccountConflict { .. }
                 }
@@ -156,22 +159,22 @@ pub fn resolve_policy_name(params: &BackendParameters, grant_name: &str) -> (Str
     }
 }
 
-/// Whether the driver should call `add_canned_policy` for this grant.
+/// Whether the driver may create a policy for this grant.
 ///
 /// External BAC policy names are validate-only — never overwritten.
 pub fn should_write_canned_policy(external_policy: bool) -> bool {
     !external_policy
 }
 
-async fn ensure_policy(
+async fn policy_needs_create(
     client: &RustfsAdminClient,
     grant_name: &str,
     params: &BackendParameters,
     policy_buckets: &[String],
-) -> Result<(), GrantError> {
+) -> Result<bool, GrantError> {
     let (policy_name, external) = resolve_policy_name(params, grant_name);
     if external {
-        // Validate-only: never add_canned_policy / replace.
+        // External policies are referenced by name only.
         client
             .get_canned_policy(&policy_name)
             .await
@@ -187,13 +190,23 @@ async fn ensure_policy(
     } else {
         debug_assert!(should_write_canned_policy(false));
         let doc = bucket_policy_document_for(policy_buckets);
-        client
-            .add_canned_policy(&policy_name, &doc)
-            .await
-            .map_err(admin_err)?;
+        let desired = rustfs_admin::normalize_canned_policy_document(&doc)
+            .map_err(|_| admin_err(rustfs_admin::RustfsClientError::InvalidPolicyDocument))?;
+        // Generated names can collide. A matching policy may be reused, but
+        // the grant has no proof that it owns a different document.
+        match client.get_canned_policy_snapshot(&policy_name).await {
+            Ok(policy) if policy.document == desired => {}
+            Ok(_) => {
+                return Err(GrantError::GeneratedPolicyConflict {
+                    policy: policy_name,
+                });
+            }
+            Err(err) if err.is_not_found() => return Ok(true),
+            Err(err) => return Err(admin_err(err)),
+        }
     }
 
-    Ok(())
+    Ok(false)
 }
 
 /// Provision or resume a grant with durable credentials and atomic CAS
@@ -225,8 +238,20 @@ pub async fn grant_bucket_access(
         .await?;
     let invalid = || admin_err(rustfs_admin::RustfsClientError::ParseResponseFailed);
     let user_info = client.grant_user(&access_key).await.map_err(admin_err)?;
-    let (policy, _) = resolve_policy_name(params, grant_name);
+    let (policy, external) = resolve_policy_name(params, grant_name);
     let caller_hash = client.operation_caller_hash();
+    let policy_document = bucket_policy_document_for(&policy_buckets);
+    let document_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        policy_document.as_bytes(),
+    ));
+    if let Some(change) = &claim.pending_policy
+        && (external
+            || change.policy != policy
+            || change.caller_hash != caller_hash
+            || change.document_hash != document_hash)
+    {
+        return Err(invalid());
+    }
     if claim.access_key_hash != ak_hash || claim.cred_secret_name != cred_name {
         return Err(invalid());
     }
@@ -349,7 +374,24 @@ pub async fn grant_bucket_access(
             return Err(invalid());
         }
     }
-    ensure_policy(client, grant_name, params, &policy_buckets).await?;
+    if claim.pending_policy.is_none()
+        && policy_needs_create(client, grant_name, params, &policy_buckets).await?
+    {
+        let change = PolicyCreate {
+            policy: policy.clone(),
+            document_hash,
+            caller_hash: caller_hash.clone(),
+            request_id: Uuid::new_v4(),
+        };
+        claim = store.save_policy_create(&claim, Some(change)).await?;
+    }
+    if let Some(change) = &claim.pending_policy {
+        client
+            .write_canned_policy_with_id(&policy, &policy_document, None, change.request_id)
+            .await
+            .map_err(admin_err)?;
+        claim = store.save_policy_create(&claim, None).await?;
+    }
     let expected_access = if let Some(change) = &pending
         && let Some(condition) = &change.access
     {
@@ -442,7 +484,10 @@ pub async fn revoke_bucket_access(
         return Ok(());
     }
     let binding = claim.binding.clone().ok_or_else(invalid)?;
-    if claim.pending.is_some() || binding.caller_hash != client.operation_caller_hash() {
+    if claim.pending.is_some()
+        || claim.pending_policy.is_some()
+        || binding.caller_hash != client.operation_caller_hash()
+    {
         return Err(invalid().into());
     }
     let claim = match claim.state {
@@ -496,6 +541,41 @@ mod tests {
             map.insert("policy".into(), p.into());
         }
         BackendParameters::from_map(&map).unwrap()
+    }
+
+    #[tokio::test]
+    async fn generated_policy_cannot_take_over_a_different_document() {
+        use axum::{Json, Router, http::Method};
+        use serde_json::json;
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |method: Method| {
+            let tx = tx.clone();
+            async move {
+                tx.send(method).unwrap();
+                Json(json!({"name":"policies/cosi-pol-ba-1","document":{"Statement":[{"Effect":"Deny","Action":["s3:*"],"Resource":["arn:aws:s3:::photos/*"]}]},"etag":"foreign"}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = rustfs_admin::RustfsAdminClient::new_with_base_url(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "access",
+            "secret",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = super::policy_needs_create(
+            &client,
+            "ba-1",
+            &params_with_policy(None),
+            &["photos".into()],
+        )
+        .await;
+        assert_eq!(calls.try_recv().unwrap(), Method::GET);
+        assert!(
+            calls.try_recv().is_err(),
+            "existing policy must not be patched"
+        );
+        assert!(result.unwrap_err().is_conflict());
+        server.abort();
     }
 
     #[test]

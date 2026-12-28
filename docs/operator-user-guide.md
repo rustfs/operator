@@ -1136,9 +1136,13 @@ ConfigMaps, user Secrets, and tier Secrets must live in the Tenant namespace. Th
 
 Policy documents are parsed by RustFS. Use S3 ARN resource patterns such as `arn:aws:s3:::bucket` and `arn:aws:s3:::bucket/*`; for all buckets, use `arn:aws:s3:::*`. A bare `Resource: "*"` is not accepted by RustFS policy parsing.
 
+A new canned policy is created only when its name was absent from the initial inventory. Updates require the revision of the document that passed the ownership check. The Operator records a successful write only after the returned revision and the live policy document both match. A concurrent change leaves the previous ownership record intact. The Operator saves the original request ID, caller, policy name, payload hash and update condition in `status.provisioning.policies[].pending` before writing. If a node already shows the new document while another node has yet to acknowledge it, the Operator replays that exact request before reporting Ready.
+
 For each `spec.users[]` entry, set `credsSecret.name` to select a user credentials Secret in the Tenant namespace. If `credsSecret` is omitted, the operator reads a Secret with the same name as `user.name`, preserving the behavior of older manifests. An explicit reference is authoritative and does not fall back to the same-name Secret when it is invalid or missing. Each resolved Secret name must be unique within the Tenant; the API rejects duplicate references, and reconciliation also blocks them when an older installed CRD does not enforce the validation. Distinct Secrets must also contain distinct `accesskey` values. Reconciliation validates all user credentials before modifying any RustFS user and rejects every colliding entry.
 
 The Secret must contain `accesskey` and `secretkey`, or the MinIO-compatible keys `CONSOLE_ACCESS_KEY` and `CONSOLE_SECRET_KEY`. If both key formats are present, their values must match. `user.name` remains the declarative and status identity; the Secret's `accesskey` is the actual RustFS user. User access keys must be at least 8 characters and must not contain whitespace, `=`, or `,`; user secret keys must be at least 8 characters. Secret selection and event routing both come from the Tenant spec; no Tenant label is required on the Secret.
+
+Upgrade the Tenant CRD before upgrading the Operator. The Operator keeps the confirmed RustFS user revision in `status.provisioning.users[].ownership.principalEtag` after creation and credential rotation. A missing revision, a missing managed user, or a user recreated with the same access key causes `UserOwnershipConflict`. A pending direct policy change also needs its original write acknowledgement, even if the current node already lists the desired policies. An older Ready or Retained status and matching Secret metadata alone cannot prove ownership. To migrate an unverified account, provision a new user entry and unique access key, then switch clients after the new user is Ready.
 
 Updating a user Secret's `secretkey`, or changing `credsSecret.name` to another Secret with the same `accesskey`, rotates that RustFS user's credential. The `accesskey` is immutable after the first successful reconciliation; use a new user entry and Secret when it must change, then migrate clients before removing the old entry.
 
@@ -1550,6 +1554,7 @@ When using the RustFS COSI driver (`rustfs.objectstorage.k8s.io`):
 
 - Prefer omitting `preferredAccessKey` so each `BucketAccess` gets a unique account id derived from the COSI grant name (`ba-<UID>`), matching Ceph COSI isolation.
 - If you set `preferredAccessKey` (or `accessKey`), the value must be unique per `BucketAccess`. Reusing the same key across claims is rejected with `AlreadyExists` so credentials are never rotated out from under another workload.
+- The driver reuses a generated policy only if its document matches the grant. A different policy with the same generated name causes a conflict and remains untouched. The driver saves the create request before submitting it. Retried grants and revocations use the saved request IDs to confirm publication across nodes.
 - Grant retries for the same `BucketAccess` are idempotent and return the same secret; the driver does not overwrite an existing user's secret key.
 
 ## 13.2 Deploying the COSI driver

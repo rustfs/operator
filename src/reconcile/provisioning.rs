@@ -42,9 +42,9 @@ use crate::types::v1alpha1::provisioning::{
 use crate::types::v1alpha1::status::Reason;
 use crate::types::v1alpha1::status::provisioning::{
     BucketVersioningStatus, ProvisioningBucketStatus, ProvisioningItemState,
-    ProvisioningItemStatus, ProvisioningPhase, ProvisioningStatus, ProvisioningUserAction,
-    ProvisioningUserChange, ProvisioningUserOwnershipState, ProvisioningUserOwnershipStatus,
-    ProvisioningUserStatus,
+    ProvisioningItemStatus, ProvisioningPhase, ProvisioningPolicyAction, ProvisioningPolicyChange,
+    ProvisioningPolicyStatus, ProvisioningStatus, ProvisioningUserAction, ProvisioningUserChange,
+    ProvisioningUserOwnershipState, ProvisioningUserOwnershipStatus, ProvisioningUserStatus,
 };
 use crate::types::v1alpha1::tenant::Tenant;
 use base64::Engine as _;
@@ -52,7 +52,9 @@ use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{ConfigMap, EnvVarSource, Secret};
 use kube::Api;
 use kube::api::{Patch, PatchParams};
-use serde_json::Value;
+use rustfs_admin::{
+    RustfsPolicySnapshot, normalize_canned_policy_document, normalize_policy_document,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -108,10 +110,10 @@ struct ProvisioningRun<'a> {
     status: ProvisioningStatus,
     failures: Vec<(Reason, String)>,
     retry: Option<CheckpointRetry>,
-    checkpoint: Option<UserCheckpoint>,
+    checkpoint: Option<IamCheckpoint>,
 }
 
-struct UserCheckpoint {
+struct IamCheckpoint {
     tenant: Tenant,
     can_finalize: bool,
 }
@@ -199,7 +201,7 @@ impl PolicyDocument {
 }
 
 impl ProvisioningRun<'_> {
-    fn previous_policy(&self, name: &str) -> Option<&ProvisioningItemStatus> {
+    fn previous_policy(&self, name: &str) -> Option<&ProvisioningPolicyStatus> {
         self.previous.policies.iter().find(|item| item.name == name)
     }
 
@@ -219,8 +221,12 @@ impl ProvisioningRun<'_> {
         self.previous.tiers.iter().find(|item| item.name == name)
     }
 
-    fn push_policy(&mut self, item: ProvisioningItemStatus) {
-        self.log_item_transition("policy", self.previous_policy(&item.name), &item);
+    fn push_policy(&mut self, item: ProvisioningPolicyStatus) {
+        self.log_item_transition(
+            "policy",
+            self.previous_policy(&item.name).map(AsRef::as_ref),
+            &item,
+        );
         if item.state == ProvisioningItemState::Failed.as_str() {
             self.failures
                 .push((reason_from_str(&item.reason), item_message(&item)));
@@ -412,7 +418,7 @@ impl ProvisioningRun<'_> {
             .policies
             .iter()
             .find(|item| item.state == ProvisioningItemState::Pending.as_str())
-            .map(item_message)
+            .map(|item| item_message(item))
             .or_else(|| {
                 self.status
                     .tiers
@@ -485,7 +491,10 @@ impl ProvisioningRun<'_> {
                 item.last_applied_hash = previous.last_applied_hash.clone();
                 item.last_applied_generation = previous.last_applied_generation;
             }
-            self.push_policy(item);
+            let pending = self
+                .previous_policy(&policy.name)
+                .and_then(|previous| previous.pending.clone());
+            self.push_policy(ProvisioningPolicyStatus { item, pending });
         }
         for user in &self.tenant.spec.users {
             let mut item = self.item(
@@ -547,7 +556,10 @@ impl ProvisioningRun<'_> {
         let policies = desired_names(self.tenant.spec.policies.iter().map(|policy| &policy.name));
         for previous in &self.previous.policies {
             if !policies.contains(&previous.name) {
-                self.status.policies.push(self.retained_item(previous));
+                self.status.policies.push(ProvisioningPolicyStatus {
+                    item: self.retained_item(previous),
+                    pending: previous.pending.clone(),
+                });
             }
         }
 
@@ -704,9 +716,14 @@ pub(super) async fn reconcile_provisioning(
         }
     };
 
-    reconcile_policies(&mut run, &client, &mut live_policies).await;
-    if let Some(retry) = reconcile_users(&mut run, &client, &live_policies, &user_credentials).await
-    {
+    let retry = match reconcile_policies(&mut run, &client, &mut live_policies).await {
+        Err(retry) => Some(retry),
+        Ok(()) => {
+            let live_policy_names = live_policies.into_keys().collect();
+            reconcile_users(&mut run, &client, &live_policy_names, &user_credentials).await
+        }
+    };
+    if let Some(retry) = retry {
         return ProvisioningReconcileResult {
             status: run.status,
             outcome: ProvisioningOutcome::Retry {
@@ -727,7 +744,7 @@ pub(super) async fn reconcile_provisioning(
             return ProvisioningReconcileResult {
                 status: result.status,
                 outcome: ProvisioningOutcome::Retry {
-                    message: "Tenant status changed before the user checkpoint".to_owned(),
+                    message: "Tenant status changed before the IAM checkpoint".to_owned(),
                     retry_after: CHECKPOINT_CONFLICT_RETRY,
                     persist_status: false,
                 },
@@ -787,10 +804,12 @@ fn client_error_outcome(error: RustfsClientError) -> (Reason, String, bool) {
     }
 }
 
+type LivePolicies = BTreeMap<String, RustfsPolicySnapshot>;
+
 async fn load_live_policies(
     client: &RustfsAdminClient,
     tenant: &Tenant,
-) -> Result<BTreeMap<String, String>, SpecLoadError> {
+) -> Result<LivePolicies, SpecLoadError> {
     if tenant.spec.policies.is_empty()
         && tenant
             .spec
@@ -801,69 +820,72 @@ async fn load_live_policies(
         return Ok(BTreeMap::new());
     }
 
-    let mut policies = client
-        .list_canned_policies()
+    client
+        .list_canned_policy_snapshots()
         .await
         .map_err(|error| SpecLoadError {
             reason: Reason::PolicyApplyFailed,
             message: format!("failed to list RustFS canned policies: {error}"),
             transient: error.is_transient(),
-        })?;
-
-    for (name, document) in &mut policies {
-        *document = normalize_policy_document(document).map_err(|error| SpecLoadError {
-            reason: Reason::PolicyApplyFailed,
-            message: format!("failed to normalize live RustFS policy '{name}': {error}"),
-            transient: false,
-        })?;
-    }
-
-    Ok(policies)
+        })
 }
 
 async fn reconcile_policies(
     run: &mut ProvisioningRun<'_>,
     client: &RustfsAdminClient,
-    live_policies: &mut BTreeMap<String, String>,
-) {
+    live_policies: &mut LivePolicies,
+) -> Result<(), CheckpointRetry> {
     let policies = run.tenant.spec.policies.clone();
     for policy in &policies {
-        let item = reconcile_policy(run, client, live_policies, policy).await;
+        let item = reconcile_policy(run, client, live_policies, policy).await?;
         run.push_policy(item);
     }
+    Ok(())
 }
 
 async fn reconcile_policy(
     run: &mut ProvisioningRun<'_>,
     client: &RustfsAdminClient,
-    live_policies: &mut BTreeMap<String, String>,
+    live_policies: &mut LivePolicies,
     policy: &ProvisioningPolicy,
-) -> ProvisioningItemStatus {
+) -> Result<ProvisioningPolicyStatus, CheckpointRetry> {
     let previous = run.previous_policy(&policy.name).cloned();
+    let mut pending = previous.as_ref().and_then(|p| p.pending.clone());
     let document = match load_policy_source(
         run,
         &policy.document,
         Reason::PolicyApplyFailed,
         "policy",
+        normalize_canned_policy_document,
     )
     .await
     {
         Ok(document) => document,
         Err(error) => {
-            return run.item_from_spec_error(previous.as_ref(), &policy.name, error);
+            let mut item = run.item_from_spec_error(previous.as_ref(), &policy.name, error);
+            if let Some(previous) = &previous {
+                item.last_applied_hash = previous.last_applied_hash.clone();
+                item.last_applied_generation = previous.last_applied_generation;
+            }
+            return Ok(ProvisioningPolicyStatus { item, pending });
         }
     };
 
     let desired_hash = document.hash();
-    let live_hash = live_policies
-        .get(&policy.name)
-        .map(|live_document| hash_document(live_document));
-    let item = match policy_reconcile_action(
-        previous.as_ref(),
-        live_hash.as_deref(),
-        &desired_hash,
-        Reason::PolicyConflict,
-    ) {
+    let live = live_policies.get(&policy.name);
+    let live_hash = live.map(|live| hash_document(&live.document));
+    // A matching local document may still have an outstanding peer publication.
+    let action = if pending.is_some() {
+        PolicyReconcileAction::Apply("RustFS policy publication was confirmed")
+    } else {
+        policy_reconcile_action(
+            previous.as_deref(),
+            live_hash.as_deref(),
+            &desired_hash,
+            Reason::PolicyConflict,
+        )
+    };
+    let item = match action {
         PolicyReconcileAction::Ready(message) => run.item(
             previous.as_ref(),
             &policy.name,
@@ -872,8 +894,52 @@ async fn reconcile_policy(
             message,
         ),
         PolicyReconcileAction::Apply(message) => {
-            match apply_policy(client, live_policies, &policy.name, &document.raw).await {
+            let change = policy_change(
+                run.tenant,
+                client,
+                &policy.name,
+                &document,
+                live,
+                pending.as_ref(),
+            );
+            let result = if let Some(change) = change {
+                if pending.is_none() {
+                    let item = run.item(
+                        previous.as_ref(),
+                        &policy.name,
+                        ProvisioningItemState::Pending,
+                        Reason::ProvisioningPending,
+                        "Operator is preparing a conditional RustFS policy change",
+                    );
+                    let checkpoint = ProvisioningPolicyStatus {
+                        item: finalize_policy_item_status(
+                            item,
+                            previous.as_deref(),
+                            desired_hash.clone(),
+                            run.tenant.metadata.generation,
+                        ),
+                        pending: Some(change.clone()),
+                    };
+                    match persist_iam_checkpoints(run, &[], Some(&checkpoint)).await {
+                        Ok(()) => pending = Some(change.clone()),
+                        Err(CheckpointError::Retry(retry)) => return Err(retry),
+                        Err(CheckpointError::Permanent { message }) => {
+                            let mut failed = checkpoint;
+                            failed.pending = None;
+                            failed.state = ProvisioningItemState::Failed.as_str().to_owned();
+                            failed.reason = Reason::PolicyApplyFailed.as_str().to_owned();
+                            failed.message = Some(message);
+                            return Ok(failed);
+                        }
+                    }
+                }
+                apply_policy(client, live_policies, &change, &document.raw).await
+            } else {
+                Err(RustfsClientError::PolicyRevisionMismatch)
+            };
+            match result {
                 Ok(applied_hash) => {
+                    pending = None;
                     let mut item = run.item(
                         previous.as_ref(),
                         &policy.name,
@@ -887,7 +953,11 @@ async fn reconcile_policy(
                 Err(error) => run.item_from_admin_error(
                     previous.as_ref(),
                     &policy.name,
-                    Reason::PolicyApplyFailed,
+                    if error.is_conflict() {
+                        Reason::PolicyConflict
+                    } else {
+                        Reason::PolicyApplyFailed
+                    },
                     error,
                     format!("failed to apply RustFS policy '{}'", policy.name),
                 ),
@@ -902,14 +972,68 @@ async fn reconcile_policy(
         ),
     };
 
-    finalize_policy_item_status(
+    let item = finalize_policy_item_status(
         item,
-        previous.as_ref(),
-        &policy.name,
+        previous.as_deref(),
         desired_hash,
-        live_policies,
         run.tenant.metadata.generation,
-    )
+    );
+    Ok(ProvisioningPolicyStatus { item, pending })
+}
+
+fn policy_change(
+    tenant: &Tenant,
+    client: &RustfsAdminClient,
+    name: &str,
+    document: &PolicyDocument,
+    live: Option<&RustfsPolicySnapshot>,
+    pending: Option<&ProvisioningPolicyChange>,
+) -> Option<ProvisioningPolicyChange> {
+    let tenant_uid = tenant
+        .metadata
+        .uid
+        .as_deref()
+        .filter(|uid| !uid.is_empty())?;
+    let caller_hash = client.operation_caller_hash();
+    // Bind the actual JSON payload. Normalization for semantic comparison
+    // may reorder arrays or expand scalar fields, changing the request.
+    let payload = serde_json::from_str::<serde_json::Value>(&document.raw).ok()?;
+    let document_hash = hash_document(&payload.to_string());
+    if let Some(change) = pending {
+        let matches_original = match (change.action, change.etag.as_deref()) {
+            (ProvisioningPolicyAction::Create, None) => live.is_none(),
+            (ProvisioningPolicyAction::Update, Some(tag)) if !tag.trim().is_empty() => {
+                live.is_some_and(|policy| policy.etag.as_deref() == Some(tag))
+            }
+            _ => return None,
+        };
+        if change.tenant_uid != tenant_uid
+            || change.policy_name != name
+            || change.caller_hash != caller_hash
+            || change.document_hash != document_hash
+            || super::operation_request_id(&change.request_id).is_none()
+            || (!matches_original && live.is_none_or(|p| p.document != document.normalized))
+        {
+            return None;
+        }
+        return Some(change.clone());
+    }
+    let (action, etag) = match live {
+        None => (ProvisioningPolicyAction::Create, None),
+        Some(policy) => (
+            ProvisioningPolicyAction::Update,
+            Some(policy.etag.clone().filter(|tag| !tag.trim().is_empty())?),
+        ),
+    };
+    Some(ProvisioningPolicyChange {
+        action,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        policy_name: name.to_owned(),
+        tenant_uid: tenant_uid.to_owned(),
+        caller_hash,
+        document_hash,
+        etag,
+    })
 }
 
 fn policy_reconcile_action(
@@ -950,17 +1074,12 @@ fn policy_reconcile_action(
 fn finalize_policy_item_status(
     mut item: ProvisioningItemStatus,
     previous: Option<&ProvisioningItemStatus>,
-    policy_name: &str,
     desired_hash: String,
-    live_policies: &BTreeMap<String, String>,
     generation: Option<i64>,
 ) -> ProvisioningItemStatus {
     item.desired_hash = Some(desired_hash);
     if item.last_applied_hash.is_none() && item.state == ProvisioningItemState::Ready.as_str() {
-        item.last_applied_hash = live_policies
-            .get(policy_name)
-            .map(|live_document| hash_document(live_document))
-            .or_else(|| item.desired_hash.clone());
+        item.last_applied_hash = item.desired_hash.clone();
     }
     if item.last_applied_hash.is_none() {
         item.last_applied_hash = previous.and_then(|item| item.last_applied_hash.clone());
@@ -983,6 +1102,7 @@ async fn load_policy_source(
     source: &PolicyDocumentSource,
     apply_failed: Reason,
     kind: &str,
+    normalize: fn(&str) -> Result<String, String>,
 ) -> Result<PolicyDocument, SpecLoadError> {
     let reference = &source.config_map_key_ref;
     let config_map: ConfigMap =
@@ -1021,33 +1141,38 @@ async fn load_policy_source(
             transient: false,
         })?;
 
-    PolicyDocument::parse(raw).map_err(|message| SpecLoadError {
-        reason: apply_failed,
-        message,
-        transient: false,
-    })
+    normalize(raw)
+        .map(|normalized| PolicyDocument {
+            raw: raw.clone(),
+            normalized,
+        })
+        .map_err(|message| SpecLoadError {
+            reason: apply_failed,
+            message,
+            transient: false,
+        })
 }
 
 async fn apply_policy(
     client: &RustfsAdminClient,
-    live_policies: &mut BTreeMap<String, String>,
-    name: &str,
+    live_policies: &mut LivePolicies,
+    change: &ProvisioningPolicyChange,
     document: &str,
 ) -> Result<String, RustfsClientError> {
-    client.add_canned_policy(name, document).await?;
-
-    let live_document = client.get_canned_policy(name).await?;
-    let live_document = normalize_policy_document(&live_document)
-        .map_err(|_| RustfsClientError::InvalidPolicyDocument)?;
-    let live_hash = hash_document(&live_document);
-    live_policies.insert(name.to_string(), live_document);
+    let id = super::operation_request_id(&change.request_id)
+        .ok_or(RustfsClientError::PolicyRevisionMismatch)?;
+    let confirmed = client
+        .write_canned_policy_with_id(&change.policy_name, document, change.etag.as_deref(), id)
+        .await?;
+    let live_hash = hash_document(&confirmed.document);
+    live_policies.insert(change.policy_name.clone(), confirmed);
     Ok(live_hash)
 }
 
 async fn reconcile_users(
     run: &mut ProvisioningRun<'_>,
     client: &RustfsAdminClient,
-    live_policies: &BTreeMap<String, String>,
+    live_policies: &BTreeSet<String>,
     credentials_preflight: &UserCredentialsPreflight,
 ) -> Option<CheckpointRetry> {
     let failed_spec_policies = run
@@ -1251,7 +1376,7 @@ fn duplicate_user_access_key_hashes(
 async fn prepare_user_reconcile(
     run: &mut ProvisioningRun<'_>,
     client: &RustfsAdminClient,
-    live_policies: &BTreeMap<String, String>,
+    live_policies: &BTreeSet<String>,
     failed_spec_policies: &BTreeSet<String>,
     pending_spec_policies: &BTreeSet<String>,
     user: &ProvisioningUser,
@@ -1319,7 +1444,7 @@ async fn prepare_user_reconcile(
     if let Some(policy_name) = user
         .policies
         .iter()
-        .find(|policy_name| !live_policies.contains_key(*policy_name))
+        .find(|policy_name| !live_policies.contains(*policy_name))
     {
         let item = run.item(
             previous.as_ref(),
@@ -1356,73 +1481,21 @@ async fn prepare_user_reconcile(
     };
 
     let exists = existing_user.is_some();
-    let mut ownership =
-        match matching_user_ownership(previous.as_ref(), run.tenant, user, credentials) {
-            Ok(ownership) => ownership,
-            Err(message) => {
-                let item = run.item(
-                    previous.as_ref(),
-                    &user.name,
-                    ProvisioningItemState::Failed,
-                    Reason::UserOwnershipConflict,
-                    message,
-                );
-                return UserReconcilePlan::Complete(Box::new(annotate_user_item(
-                    item,
-                    user,
-                    previous.as_ref(),
-                    None,
-                )));
-            }
-        };
-    let mut checkpoint_update = None;
-
-    if exists && ownership.is_none() {
-        if legacy_user_status_can_migrate(previous.as_ref(), user, credentials) {
-            let managed_ownership = match user_ownership(
-                run.tenant,
-                user,
-                credentials,
-                ProvisioningUserOwnershipState::Managed,
-            ) {
-                Ok(ownership) => ownership,
-                Err(message) => {
-                    let item = run.item(
-                        previous.as_ref(),
-                        &user.name,
-                        ProvisioningItemState::Failed,
-                        Reason::UserOwnershipCheckpointFailed,
-                        message,
-                    );
-                    return UserReconcilePlan::Complete(Box::new(annotate_user_item(
-                        item,
-                        user,
-                        previous.as_ref(),
-                        None,
-                    )));
-                }
-            };
-            let managed_checkpoint = run.item(
-                previous.as_ref(),
-                &user.name,
-                ProvisioningItemState::Ready,
-                Reason::ProvisioningConfigured,
-                "Legacy operator-managed RustFS user ownership was migrated",
-            );
-            // Preserve the legacy observed Secret version so a concurrently rotated Secret is
-            // still applied after the ownership checkpoint has been persisted.
-            let mut managed_checkpoint =
-                annotate_user_item(managed_checkpoint, user, previous.as_ref(), None);
-            managed_checkpoint.ownership = Some(managed_ownership.clone());
-            checkpoint_update = Some(managed_checkpoint);
-            ownership = Some(managed_ownership);
-        } else {
+    let mut ownership = match matching_user_ownership(
+        previous.as_ref(),
+        run.tenant,
+        user,
+        credentials,
+        existing_user.as_ref(),
+    ) {
+        Ok(ownership) => ownership,
+        Err(message) => {
             let item = run.item(
                 previous.as_ref(),
                 &user.name,
                 ProvisioningItemState::Failed,
                 Reason::UserOwnershipConflict,
-                "RustFS user already exists without a matching operator ownership checkpoint; choose a different access key or remove the unmanaged user",
+                message,
             );
             return UserReconcilePlan::Complete(Box::new(annotate_user_item(
                 item,
@@ -1431,15 +1504,27 @@ async fn prepare_user_reconcile(
                 None,
             )));
         }
+    };
+    let mut checkpoint_update = None;
+
+    if exists && ownership.is_none() {
+        let item = run.item(
+            previous.as_ref(),
+            &user.name,
+            ProvisioningItemState::Failed,
+            Reason::UserOwnershipConflict,
+            "RustFS user already exists without a matching operator ownership checkpoint. Choose a different access key.",
+        );
+        return UserReconcilePlan::Complete(Box::new(annotate_user_item(
+            item,
+            user,
+            previous.as_ref(),
+            None,
+        )));
     }
 
     if !exists && ownership.is_none() {
-        let pending_ownership = match user_ownership(
-            run.tenant,
-            user,
-            credentials,
-            ProvisioningUserOwnershipState::PendingCreate,
-        ) {
+        let pending_ownership = match pending_user_ownership(run.tenant, user, credentials) {
             Ok(ownership) => ownership,
             Err(message) => {
                 let item = run.item(
@@ -1585,10 +1670,11 @@ async fn execute_prepared_user(
                 .await?
                 .filter(|info| info.etag.as_ref() == Some(&etag))
                 .ok_or(RustfsClientError::ParseResponseFailed)?;
-            next_user_change(client, &user, &credentials, Some(&current), false)
+            let access = next_user_change(client, &user, &credentials, Some(&current), false)?;
+            Ok::<_, RustfsClientError>((etag, access))
         }
         .await;
-        let follow_up = match follow_up {
+        let (principal_etag, follow_up) = match follow_up {
             Ok(change) => change,
             Err(error) => {
                 let item = run.item_from_admin_error(
@@ -1604,6 +1690,7 @@ async fn execute_prepared_user(
             }
         };
         ownership.state = ProvisioningUserOwnershipState::Managed;
+        ownership.principal_etag = Some(principal_etag);
         ownership.pending = follow_up;
         if ownership.pending.is_some() {
             let item = run.item(
@@ -1629,8 +1716,9 @@ async fn execute_prepared_user(
         }
     }
     ownership.state = ProvisioningUserOwnershipState::Managed;
+    // A matching local GET does not confirm publication to the other nodes.
+    // Finish the original SetAccess request before clearing its checkpoint.
     if let Some(change) = &ownership.pending
-        && (credentials_applied || !direct_policies_match)
         && let Err(error) = apply_user_access(client, &credentials, change).await
     {
         let item = run.item_from_admin_error(
@@ -1680,7 +1768,7 @@ async fn execute_prepared_user(
 async fn reconcile_user(
     run: &mut ProvisioningRun<'_>,
     client: &RustfsAdminClient,
-    live_policies: &BTreeMap<String, String>,
+    live_policies: &BTreeSet<String>,
     failed_spec_policies: &BTreeSet<String>,
     user: &ProvisioningUser,
     credentials: &UserCredentials,
@@ -1724,6 +1812,7 @@ fn matching_user_ownership(
     tenant: &Tenant,
     user: &ProvisioningUser,
     credentials: &UserCredentials,
+    current: Option<&RustfsUserInfo>,
 ) -> Result<Option<ProvisioningUserOwnershipStatus>, &'static str> {
     let Some(ownership) = previous.and_then(|item| item.ownership.as_ref()) else {
         return Ok(None);
@@ -1743,38 +1832,41 @@ fn matching_user_ownership(
         );
     }
 
-    let pending_create = ownership
-        .pending
-        .as_ref()
-        .is_some_and(|change| change.action == ProvisioningUserAction::Create);
-    if (ownership.state == ProvisioningUserOwnershipState::PendingCreate) != pending_create {
-        return Err("Pending RustFS user creation requires the original creation request");
+    let pending = ownership.pending.as_ref();
+    let action = pending.map(|change| change.action);
+    match ownership.state {
+        ProvisioningUserOwnershipState::PendingCreate => {
+            if action != Some(ProvisioningUserAction::Create) || ownership.principal_etag.is_some()
+            {
+                return Err("Pending RustFS user creation requires the original creation request");
+            }
+        }
+        ProvisioningUserOwnershipState::Managed => {
+            let Some(etag) = ownership
+                .principal_etag
+                .as_deref()
+                .filter(|etag| !etag.trim().is_empty())
+            else {
+                return Err("Managed RustFS user has no confirmed principal revision");
+            };
+            // A lost reset response may leave the live revision ahead of the checkpoint.
+            // Only the original conditional reset can prove the new revision in that case.
+            if action == Some(ProvisioningUserAction::Create)
+                || pending.is_some_and(|change| change.user_etag.as_deref() != Some(etag))
+                || (action != Some(ProvisioningUserAction::ResetSecret)
+                    && current.and_then(|info| info.etag.as_deref()) != Some(etag))
+            {
+                return Err("RustFS user no longer matches the confirmed principal revision");
+            }
+        }
     }
     Ok(Some(ownership.clone()))
 }
 
-fn legacy_user_status_can_migrate(
-    previous: Option<&ProvisioningUserStatus>,
-    user: &ProvisioningUser,
-    credentials: &UserCredentials,
-) -> bool {
-    let Some(previous) = previous else {
-        return false;
-    };
-    let current_access_key_hash = access_key_hash(&credentials.access_key);
-    matches!(
-        previous.state.as_str(),
-        state if state == ProvisioningItemState::Ready.as_str()
-            || state == ProvisioningItemState::Retained.as_str()
-    ) && previous.last_applied_access_key_hash.as_deref() == Some(current_access_key_hash.as_str())
-        && previous.observed_secret_name.as_deref() == Some(user.credentials_secret_name())
-}
-
-fn user_ownership(
+fn pending_user_ownership(
     tenant: &Tenant,
     user: &ProvisioningUser,
     credentials: &UserCredentials,
-    state: ProvisioningUserOwnershipState,
 ) -> Result<ProvisioningUserOwnershipStatus, &'static str> {
     let Some(tenant_uid) = tenant.metadata.uid.as_deref() else {
         return Err(
@@ -1782,10 +1874,11 @@ fn user_ownership(
         );
     };
     Ok(ProvisioningUserOwnershipStatus {
-        state,
+        state: ProvisioningUserOwnershipState::PendingCreate,
         tenant_uid: tenant_uid.to_string(),
         user_name: user.name.clone(),
         access_key_hash: access_key_hash(&credentials.access_key),
+        principal_etag: None,
         pending: None,
     })
 }
@@ -1794,7 +1887,15 @@ async fn persist_user_ownership_checkpoints(
     run: &mut ProvisioningRun<'_>,
     checkpoints: &[ProvisioningUserStatus],
 ) -> Result<(), CheckpointError> {
-    if checkpoints.is_empty() {
+    persist_iam_checkpoints(run, checkpoints, None).await
+}
+
+async fn persist_iam_checkpoints(
+    run: &mut ProvisioningRun<'_>,
+    checkpoints: &[ProvisioningUserStatus],
+    policy: Option<&ProvisioningPolicyStatus>,
+) -> Result<(), CheckpointError> {
+    if checkpoints.is_empty() && policy.is_none() {
         return Ok(());
     }
     let api: Api<Tenant> = Api::namespaced(run.ctx.client.clone(), run.namespace);
@@ -1810,37 +1911,19 @@ async fn persist_user_ownership_checkpoints(
         let current = latest.metadata.resource_version == run.tenant.metadata.resource_version;
         (latest, current)
     };
+    let mut status = latest.status.unwrap_or_default();
+    // This CAS merges completed policies, users and buckets as well as the
+    // new request. The first merge must still see the entire original snapshot.
     if latest.metadata.uid != run.tenant.metadata.uid
         || latest.metadata.generation != run.tenant.metadata.generation
+        || (policy.is_some() && !can_finalize)
+        || (run.checkpoint.is_none() && status.provisioning != run.previous)
     {
         return Err(CheckpointError::Retry(CheckpointRetry {
-            message: "Tenant identity or generation changed before persisting the RustFS user ownership checkpoint"
+            message: "Tenant identity, generation or status changed before persisting the RustFS IAM checkpoint"
                 .to_string(),
             retry_after: CHECKPOINT_CONFLICT_RETRY,
         }));
-    }
-    for checkpoint in checkpoints {
-        let previous_user = run
-            .previous
-            .users
-            .iter()
-            .find(|item| item.name == checkpoint.name);
-        let latest_user = latest.status.as_ref().and_then(|status| {
-            status
-                .provisioning
-                .users
-                .iter()
-                .find(|item| item.name == checkpoint.name)
-        });
-        if run.checkpoint.is_none() && latest_user != previous_user {
-            return Err(CheckpointError::Retry(CheckpointRetry {
-                message: format!(
-                    "Tenant user '{}' provisioning status changed before persisting the RustFS user ownership checkpoint",
-                    checkpoint.name
-                ),
-                retry_after: CHECKPOINT_CONFLICT_RETRY,
-            }));
-        }
     }
     let Some(resource_version) = latest.metadata.resource_version.clone() else {
         return Err(CheckpointError::Permanent {
@@ -1849,12 +1932,11 @@ async fn persist_user_ownership_checkpoints(
         });
     };
 
-    let mut provisioning = latest
-        .status
-        .as_ref()
-        .map(|status| status.provisioning.clone())
-        .unwrap_or_default();
+    let provisioning = &mut status.provisioning;
     merge_provisioning_items(&mut provisioning.policies, &run.status.policies);
+    if let Some(policy) = policy {
+        merge_provisioning_items(&mut provisioning.policies, std::slice::from_ref(policy));
+    }
     merge_provisioning_user_items(&mut provisioning.users, &run.status.users);
     merge_provisioning_bucket_items(&mut provisioning.buckets, &run.status.buckets);
     merge_provisioning_user_items(&mut provisioning.users, checkpoints);
@@ -1870,8 +1952,6 @@ async fn persist_user_ownership_checkpoints(
         .buckets
         .sort_by(|left, right| left.name.cmp(&right.name));
 
-    let mut status = latest.status.unwrap_or_default();
-    status.provisioning = provisioning;
     let status_patch = serde_json::json!({
         "metadata": { "resourceVersion": resource_version },
         "status": status,
@@ -1898,6 +1978,20 @@ async fn persist_user_ownership_checkpoints(
             retry_after: CHECKPOINT_TRANSIENT_RETRY,
         }));
     }
+    if let Some(expected) = policy {
+        let persisted = updated.status.as_ref().and_then(|status| {
+            status
+                .provisioning
+                .policies
+                .iter()
+                .find(|p| p.name == expected.name)
+        });
+        if persisted != Some(expected) {
+            return Err(CheckpointError::Permanent {
+                message: "Kubernetes did not persist the expected RustFS policy request. Upgrade the Tenant CRD before the Operator.".to_owned(),
+            });
+        }
+    }
     for checkpoint in checkpoints {
         let persisted_checkpoint = updated.status.as_ref().and_then(|status| {
             status
@@ -1917,7 +2011,7 @@ async fn persist_user_ownership_checkpoints(
             });
         }
     }
-    run.checkpoint = Some(UserCheckpoint {
+    run.checkpoint = Some(IamCheckpoint {
         tenant: updated,
         can_finalize,
     });
@@ -1969,8 +2063,8 @@ fn checkpoint_error_message(error: CheckpointError) -> String {
 }
 
 fn merge_provisioning_items(
-    destination: &mut Vec<ProvisioningItemStatus>,
-    updates: &[ProvisioningItemStatus],
+    destination: &mut Vec<ProvisioningPolicyStatus>,
+    updates: &[ProvisioningPolicyStatus],
 ) {
     for update in updates {
         if let Some(item) = destination.iter_mut().find(|item| item.name == update.name) {
@@ -4383,6 +4477,7 @@ async fn desired_bucket_policy(
                 source,
                 Reason::BucketPolicyApplyFailed,
                 "bucket policy",
+                normalize_policy_document,
             )
             .await,
         );
@@ -4733,101 +4828,6 @@ fn is_ipv4_address_like(value: &str) -> bool {
     }) && parts.next().is_none()
 }
 
-fn normalize_policy_document(document: &str) -> Result<String, String> {
-    let value = serde_json::from_str::<Value>(document)
-        .map_err(|error| format!("policy document must be valid JSON: {error}"))?;
-    let normalized = normalize_policy_value(value);
-    serde_json::to_string(&normalized)
-        .map_err(|error| format!("failed to normalize policy document: {error}"))
-}
-
-fn normalize_policy_value(value: Value) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            if object
-                .get("ID")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.is_empty())
-            {
-                object.remove("ID");
-            }
-
-            match object.get("Statement").cloned() {
-                Some(Value::Array(statements)) => {
-                    let mut normalized_statements = statements
-                        .iter()
-                        .map(normalize_policy_statement)
-                        .collect::<Vec<_>>();
-                    normalized_statements.sort_by_key(statement_sort_key);
-                    object.insert("Statement".to_string(), Value::Array(normalized_statements));
-                }
-                Some(statement) => {
-                    object.insert(
-                        "Statement".to_string(),
-                        normalize_policy_statement(&statement),
-                    );
-                }
-                None => {}
-            }
-
-            Value::Object(object)
-        }
-        value => value,
-    }
-}
-
-fn normalize_policy_statement(statement: &Value) -> Value {
-    match statement {
-        Value::Object(object) => {
-            let mut normalized = object.clone();
-            for key in ["Action", "NotAction", "Resource", "NotResource"] {
-                if let Some(value) = normalized.get(key).cloned() {
-                    normalized.insert(key.to_string(), normalize_string_or_string_array(&value));
-                }
-            }
-            if normalized
-                .get("Sid")
-                .and_then(Value::as_str)
-                .is_some_and(|sid| sid.is_empty())
-            {
-                normalized.remove("Sid");
-            }
-            if normalized
-                .get("Condition")
-                .is_some_and(is_empty_json_object)
-            {
-                normalized.remove("Condition");
-            }
-            Value::Object(normalized)
-        }
-        statement => statement.clone(),
-    }
-}
-
-fn normalize_string_or_string_array(value: &Value) -> Value {
-    match value {
-        Value::String(action) => Value::String(action.clone()),
-        Value::Array(items) => {
-            let mut normalized = items.clone();
-            normalized.sort_by(|left, right| {
-                left.as_str()
-                    .unwrap_or_default()
-                    .cmp(right.as_str().unwrap_or_default())
-            });
-            Value::Array(normalized)
-        }
-        _ => value.clone(),
-    }
-}
-
-fn is_empty_json_object(value: &Value) -> bool {
-    value.as_object().is_some_and(|object| object.is_empty())
-}
-
-fn statement_sort_key(statement: &Value) -> String {
-    normalize_policy_statement(statement).to_string()
-}
-
 fn hash_document(document: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(document.as_bytes());
@@ -4892,6 +4892,7 @@ mod tests {
     use k8s_openapi::api::core::v1::{EnvVar, SecretKeySelector};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use kube::{Client, client::Body as KubeBody};
+    use serde_json::Value;
     use std::convert::Infallible;
     use std::sync::{
         Arc,
@@ -5424,7 +5425,7 @@ mod tests {
         });
         let client =
             RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
-        let live_policies = BTreeMap::from([("readwrite".to_string(), "{}".to_string())]);
+        let live_policies = BTreeSet::from(["readwrite".to_string()]);
 
         let credentials_preflight = preflight_user_credentials(&run).await;
         reconcile_users(&mut run, &client, &live_policies, &credentials_preflight).await;
@@ -5499,7 +5500,7 @@ mod tests {
         );
 
         let credentials_preflight = preflight_user_credentials(&run).await;
-        reconcile_users(&mut run, &client, &BTreeMap::new(), &credentials_preflight).await;
+        reconcile_users(&mut run, &client, &BTreeSet::new(), &credentials_preflight).await;
 
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
         assert_eq!(run.status.users.len(), 1);
@@ -5605,56 +5606,49 @@ mod tests {
             tenant_uid: "tenant-uid-a".to_string(),
             user_name: "app-user".to_string(),
             access_key_hash: access_key_hash("appuser01"),
+            principal_etag: (state == ProvisioningUserOwnershipState::Managed)
+                .then(|| "user-revision".to_owned()),
             pending: None,
         });
         item
     }
 
     #[test]
-    fn legacy_user_migration_requires_complete_matching_ready_or_retained_status() {
+    fn managed_user_requires_a_confirmed_principal_revision() {
         let user = provisioning_user("app-user", "app-user-secret", "readwrite");
+        let tenant = provisioning_test_tenant(user.clone(), ProvisioningStatus::default());
         let credentials = user_credentials("5");
         let mut previous = owned_user_status(ProvisioningUserOwnershipState::Managed, "4");
-        previous.ownership = None;
-
-        assert!(legacy_user_status_can_migrate(
-            Some(&previous),
-            &user,
-            &credentials
-        ));
-        previous.state = ProvisioningItemState::Retained.as_str().to_string();
-        assert!(legacy_user_status_can_migrate(
-            Some(&previous),
-            &user,
-            &credentials
-        ));
-
-        previous.state = ProvisioningItemState::Failed.as_str().to_string();
-        assert!(!legacy_user_status_can_migrate(
-            Some(&previous),
-            &user,
-            &credentials
-        ));
-        previous.state = ProvisioningItemState::Ready.as_str().to_string();
-        previous.last_applied_access_key_hash = None;
-        assert!(!legacy_user_status_can_migrate(
-            Some(&previous),
-            &user,
-            &credentials
-        ));
-        previous.last_applied_access_key_hash = Some(access_key_hash("different-user"));
-        assert!(!legacy_user_status_can_migrate(
-            Some(&previous),
-            &user,
-            &credentials
-        ));
-        previous.last_applied_access_key_hash = Some(access_key_hash("appuser01"));
-        previous.observed_secret_name = Some("different-secret".to_string());
-        assert!(!legacy_user_status_can_migrate(
-            Some(&previous),
-            &user,
-            &credentials
-        ));
+        let current = RustfsUserInfo {
+            etag: Some("user-revision".into()),
+            ..Default::default()
+        };
+        assert!(
+            matching_user_ownership(
+                Some(&previous),
+                &tenant,
+                &user,
+                &credentials,
+                Some(&current)
+            )
+            .is_ok()
+        );
+        assert!(
+            matching_user_ownership(Some(&previous), &tenant, &user, &credentials, None).is_err()
+        );
+        for invalid in [None, Some(String::new()), Some("different".to_string())] {
+            previous.ownership.as_mut().unwrap().principal_etag = invalid;
+            assert!(
+                matching_user_ownership(
+                    Some(&previous),
+                    &tenant,
+                    &user,
+                    &credentials,
+                    Some(&current)
+                )
+                .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -5744,6 +5738,92 @@ mod tests {
             _ => panic!("stale checkpoint writer should retry"),
         }
         assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn user_checkpoint_cannot_overwrite_another_controllers_pending_policy() {
+        let user = provisioning_user("app-user", "app-user-secret", "tenant-policy");
+        let ready = ProvisioningPolicyStatus {
+            item: ProvisioningItemStatus::new(
+                "tenant-policy",
+                ProvisioningItemState::Ready,
+                Reason::ProvisioningConfigured.as_str(),
+            ),
+            pending: None,
+        };
+        let previous = ProvisioningStatus {
+            policies: vec![ready],
+            ..Default::default()
+        };
+        let tenant = provisioning_test_tenant(user, previous.clone());
+        // The ConfigMap changed without changing the Tenant generation. A
+        // second controller checkpointed its policy before this user's CAS.
+        let mut latest = tenant.clone();
+        latest.metadata.resource_version = Some("18".to_string());
+        let policy = &mut latest.status.as_mut().unwrap().provisioning.policies[0];
+        policy.state = ProvisioningItemState::Pending.as_str().into();
+        let mut change = test_policy_create();
+        change.action = ProvisioningPolicyAction::Update;
+        change.etag = Some("original".into());
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = writes.clone();
+        let app = Router::new().fallback(move |method: http::Method| {
+            let count = count.clone();
+            async move {
+                if method == http::Method::GET {
+                    StatusCode::NOT_FOUND
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = RustfsAdminClient::new_with_base_url(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "access",
+            "secret",
+        );
+        change.caller_hash = client.operation_caller_hash();
+        change.document_hash = hash_document(
+            r#"{"Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::example/*"]}]}"#,
+        );
+        policy.pending = Some(change);
+        let ctx = checkpoint_context(latest.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut run = empty_run(&ctx, &tenant);
+        run.previous = previous.clone();
+        run.status = previous;
+        let credentials = UserCredentialsPreflight {
+            checks: vec![UserCredentialsCheck::Checked {
+                policy_error: None,
+                credentials: Ok(user_credentials("1")),
+            }],
+            duplicate_access_key_hashes: BTreeSet::new(),
+        };
+        let retry = reconcile_users(
+            &mut run,
+            &client,
+            &BTreeSet::from(["tenant-policy".into()]),
+            &credentials,
+        )
+        .await;
+        let stored = Api::<Tenant>::namespaced(ctx.client.clone(), "storage")
+            .get("tenant-a")
+            .await
+            .unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            stored.metadata.resource_version,
+            latest.metadata.resource_version
+        );
+        assert_eq!(
+            stored.status.unwrap().provisioning,
+            latest.status.unwrap().provisioning
+        );
+        assert_eq!(retry.unwrap().retry_after, CHECKPOINT_CONFLICT_RETRY);
+        assert!(run.checkpoint.is_none());
+        server.abort();
     }
 
     #[tokio::test]
@@ -5952,7 +6032,7 @@ mod tests {
         let item = reconcile_user(
             &mut run,
             &client,
-            &BTreeMap::from([("readwrite".to_string(), "{}".to_string())]),
+            &BTreeSet::from(["readwrite".to_string()]),
             &BTreeSet::new(),
             &user,
             &credentials,
@@ -5961,6 +6041,26 @@ mod tests {
 
         assert_eq!(item.state, ProvisioningItemState::Failed.as_str());
         assert_eq!(item.reason, Reason::UserOwnershipConflict.as_str());
+        // A retained name and matching Secret metadata have no principal revision.
+        for state in [
+            ProvisioningItemState::Ready,
+            ProvisioningItemState::Retained,
+        ] {
+            let mut legacy = owned_user_status(ProvisioningUserOwnershipState::Managed, "1");
+            legacy.ownership = None;
+            legacy.state = state.as_str().into();
+            run.previous.users = vec![legacy];
+            let untrusted = reconcile_user(
+                &mut run,
+                &client,
+                &BTreeSet::from(["readwrite".to_string()]),
+                &BTreeSet::new(),
+                &user,
+                &credentials,
+            )
+            .await;
+            assert_eq!(untrusted.reason, Reason::UserOwnershipConflict.as_str());
+        }
         assert_eq!(write_requests.load(Ordering::SeqCst), 0);
         assert_eq!(kube_requests.load(Ordering::SeqCst), 0);
         let serialized = serde_json::to_string(&item).expect("status should serialize");
@@ -6009,8 +6109,10 @@ mod tests {
                         4 => {
                             assert_eq!(patch["metadata"]["resourceVersion"], "19");
                             latest_tenant.metadata.resource_version = Some("20".into());
-                            let change = &patch["status"]["provisioning"]["users"][0]["ownership"]
-                                ["pending"];
+                            let ownership =
+                                &patch["status"]["provisioning"]["users"][0]["ownership"];
+                            assert_eq!(ownership["principalEtag"], "user-revision");
+                            let change = &ownership["pending"];
                             assert_eq!(change["action"], "SetAccess");
                             assert_eq!(change["userEtag"], "user-revision");
                             assert_eq!(change["accessEtag"], "access-revision");
@@ -6095,7 +6197,7 @@ mod tests {
         let item = reconcile_user(
             &mut run,
             &client,
-            &BTreeMap::from([("readwrite".to_string(), "{}".to_string())]),
+            &BTreeSet::from(["readwrite".to_string()]),
             &BTreeSet::new(),
             &user,
             &credentials,
@@ -6115,6 +6217,10 @@ mod tests {
         assert_eq!(checkpoint["name"], "app-user");
         assert_eq!(checkpoint["state"], "Pending");
         assert_eq!(checkpoint["ownership"]["state"], "PendingCreate");
+        assert!(checkpoint["ownership"].get("principalEtag").is_none());
+        let confirmed = item.ownership.as_ref().unwrap();
+        assert_eq!(confirmed.principal_etag.as_deref(), Some("user-revision"));
+        assert!(confirmed.pending.is_none());
         assert_eq!(checkpoint["ownership"]["tenantUid"], "tenant-uid-a");
         assert_eq!(checkpoint["ownership"]["userName"], "app-user");
         assert_eq!(
@@ -6231,7 +6337,7 @@ mod tests {
         let item = reconcile_user(
             &mut run,
             &client,
-            &BTreeMap::from([("readwrite".to_string(), "{}".to_string())]),
+            &BTreeSet::from(["readwrite".to_string()]),
             &BTreeSet::new(),
             &user,
             &user_credentials("5"),
@@ -6320,10 +6426,20 @@ mod tests {
     }
 
     fn checkpoint_context(tenant: Tenant) -> Context {
+        checkpoint_context_with_policy(tenant, None)
+    }
+
+    fn checkpoint_context_with_policy(tenant: Tenant, policy: Option<Value>) -> Context {
         let state = Arc::new(Mutex::new(tenant));
         let service = service_fn(move |request: http::Request<KubeBody>| {
             let state = state.clone();
+            let policy = policy.clone();
             async move {
+                if request.uri().path().ends_with("/configmaps/policy-source") {
+                    return Ok::<_, Infallible>(http::Response::new(KubeBody::from(
+                        policy.unwrap().to_string().into_bytes(),
+                    )));
+                }
                 let mut tenant = state.lock().await;
                 if request.method() == http::Method::PATCH {
                     let body = request.into_body().collect().await.unwrap().to_bytes();
@@ -6357,9 +6473,11 @@ mod tests {
                 "/rustfs/admin/v5/users/appuser01",
                 get(|State(resets): State<Resets>| async move {
                     let mut response = user_response("read");
-                    if !resets.lock().await.is_empty() {
-                        response.0["etag"] = "rotated-revision".into();
-                    }
+                    response.0["etag"] = match resets.lock().await.len() {
+                        0 => "user-revision",
+                        1 | 2 => "rotated-revision",
+                        _ => "rotated-again",
+                    }.into();
                     response
                 }),
             )
@@ -6371,7 +6489,8 @@ mod tests {
                     if resets.len() == 1 {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
-                    axum::Json(serde_json::json!({"sessionsRevoked":true,"etag":"rotated-revision"})).into_response()
+                    let etag = if resets.len() == 2 { "rotated-revision" } else { "rotated-again" };
+                    axum::Json(serde_json::json!({"sessionsRevoked":true,"etag":etag})).into_response()
                 }),
             )
             .with_state(resets.clone());
@@ -6381,13 +6500,13 @@ mod tests {
         let client =
             RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
         let user = provisioning_user("app-user", "app-user-secret", "read");
-        let policies = BTreeMap::from([("read".into(), "{}".into())]);
+        let policies = BTreeSet::from(["read".into()]);
         let mut previous = owned_user_status(ProvisioningUserOwnershipState::Managed, "5");
 
-        for (version, expected) in [
-            ("6", ProvisioningItemState::Pending),
-            ("6", ProvisioningItemState::Ready),
-            ("7", ProvisioningItemState::Ready),
+        for (version, expected, etag) in [
+            ("6", ProvisioningItemState::Pending, "user-revision"),
+            ("6", ProvisioningItemState::Ready, "rotated-revision"),
+            ("7", ProvisioningItemState::Ready, "rotated-again"),
         ] {
             let tenant = provisioning_test_tenant(
                 user.clone(),
@@ -6409,6 +6528,12 @@ mod tests {
             )
             .await;
             assert_eq!(previous.state, expected.as_str());
+            let ownership = previous.ownership.as_ref().unwrap();
+            assert_eq!(ownership.principal_etag.as_deref(), Some(etag));
+            assert_eq!(
+                ownership.pending.is_some(),
+                expected == ProvisioningItemState::Pending
+            );
         }
         let requests = resets.lock().await;
         assert_eq!(requests.len(), 3);
@@ -6422,14 +6547,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_policy_retry_reads_direct_bindings_before_writing() -> std::io::Result<()> {
+    async fn user_policy_retry_requires_publication_even_when_the_local_binding_matches()
+    -> std::io::Result<()> {
         use axum::body::Bytes;
 
         #[derive(Default)]
         struct Binding {
             direct: String,
             add_calls: usize,
-            set_calls: usize,
+            sets: Vec<Value>,
         }
         type Shared = Arc<Mutex<Binding>>;
         let binding = Shared::default();
@@ -6437,7 +6563,12 @@ mod tests {
             .route(
                 "/rustfs/admin/v5/users/appuser01",
                 get(|State(binding): State<Shared>| async move {
-                    user_response(&binding.lock().await.direct)
+                    let binding = binding.lock().await;
+                    let mut user = user_response(&binding.direct);
+                    if !binding.sets.is_empty() {
+                        user.0["accessEtag"] = "visible-revision".into();
+                    }
+                    user
                 }),
             )
             .route(
@@ -6448,28 +6579,40 @@ mod tests {
                      axum::Json(query): axum::Json<Value>| async move {
                         if action == ":resetSecret" {
                             binding.lock().await.add_calls += 1;
-                            return Body::from(
-                                serde_json::json!({"sessionsRevoked":true,"etag":"user-revision"})
-                                    .to_string(),
-                            );
+                            return axum::Json(
+                                serde_json::json!({"sessionsRevoked":true,"etag":"user-revision"}),
+                            )
+                            .into_response();
                         }
                         assert_eq!(action, ":setAccess");
                         let mut binding = binding.lock().await;
-                        assert_eq!(query["etag"], "access-revision");
+                        let expected_etag = if binding.sets.len() < 3 {
+                            "access-revision"
+                        } else {
+                            "visible-revision"
+                        };
+                        assert_eq!(query["etag"], expected_etag);
                         assert!(query["requestId"].is_string());
                         assert_eq!(
                             query["policies"],
                             serde_json::json!(["policies/read", "policies/write"])
                         );
                         binding.direct = "read,write".into();
-                        binding.set_calls += 1;
-                        if binding.set_calls == 1 {
+                        binding.sets.push(query);
+                        if binding.sets.len() == 1 {
                             // The server committed the mapping but lost the acknowledgement.
                             let lost =
                                 Err::<Bytes, _>(std::io::Error::other("lost policy response"));
-                            return Body::from_stream(futures::stream::iter([lost]));
+                            return Body::from_stream(futures::stream::iter([lost]))
+                                .into_response();
                         }
-                        Body::from(user_response(&binding.direct).0.to_string())
+                        if binding.sets.len() == 2 {
+                            // The local binding is visible, but a peer still has not acknowledged it.
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let mut user = user_response(&binding.direct);
+                        user.0["accessEtag"] = "visible-revision".into();
+                        user.into_response()
                     },
                 ),
             )
@@ -6481,24 +6624,24 @@ mod tests {
             RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
         let mut user = provisioning_user("app-user", "app-user-secret", "read");
         user.policies.push("write".into());
-        let policies =
-            BTreeMap::from([("read".into(), "{}".into()), ("write".into(), "{}".into())]);
+        let policies = BTreeSet::from(["read".into(), "write".into()]);
         let mut previous = owned_user_status(ProvisioningUserOwnershipState::Managed, "5");
 
         for (drift, version, expected_state, adds, sets) in [
             (None, "5", ProvisioningItemState::Pending, 0, 1),
-            (None, "5", ProvisioningItemState::Ready, 0, 1),
-            (Some("write,read"), "5", ProvisioningItemState::Ready, 0, 1),
-            (Some("read"), "5", ProvisioningItemState::Ready, 0, 2),
+            (None, "5", ProvisioningItemState::Pending, 0, 2),
+            (None, "5", ProvisioningItemState::Ready, 0, 3),
+            (Some("write,read"), "5", ProvisioningItemState::Ready, 0, 3),
+            (Some("read"), "5", ProvisioningItemState::Ready, 0, 4),
             (
                 Some("read,write,extra"),
                 "5",
                 ProvisioningItemState::Ready,
                 0,
-                3,
+                5,
             ),
-            (Some("read,other"), "5", ProvisioningItemState::Ready, 0, 4),
-            (None, "6", ProvisioningItemState::Ready, 1, 4),
+            (Some("read,other"), "5", ProvisioningItemState::Ready, 0, 6),
+            (None, "6", ProvisioningItemState::Ready, 1, 6),
         ] {
             if let Some(direct) = drift {
                 binding.lock().await.direct = direct.to_string();
@@ -6524,7 +6667,22 @@ mod tests {
             .await;
             assert_eq!(previous.state, expected_state.as_str());
             let live = binding.lock().await;
-            assert_eq!((live.add_calls, live.set_calls), (adds, sets));
+            assert_eq!((live.add_calls, live.sets.len()), (adds, sets));
+            let pending = previous.ownership.as_ref().unwrap().pending.as_ref();
+            if expected_state == ProvisioningItemState::Pending {
+                let pending = pending.unwrap();
+                assert_eq!(pending.request_id, live.sets[0]["requestId"]);
+                assert_eq!(pending.access_etag.as_deref(), Some("access-revision"));
+            } else {
+                assert!(pending.is_none());
+            }
+            if sets >= 3 {
+                assert_eq!(live.sets[0], live.sets[1]);
+                assert_eq!(live.sets[1], live.sets[2]);
+            }
+            if sets > 3 {
+                assert_ne!(live.sets[2]["requestId"], live.sets[3]["requestId"]);
+            }
             assert!(matches!(live.direct.as_str(), "read,write" | "write,read"));
         }
         server.abort();
@@ -6615,7 +6773,7 @@ mod tests {
         let client =
             RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
 
-        let policies = BTreeMap::from([("readwrite".to_string(), "{}".to_string())]);
+        let policies = BTreeSet::from(["readwrite".to_string()]);
         for invalid in ["missing", "caller", "secret", "request"] {
             let mut old = run.previous.clone();
             let proof = old.users[0].ownership.as_mut().unwrap();
@@ -6650,7 +6808,7 @@ mod tests {
         let item = reconcile_user(
             &mut run,
             &client,
-            &BTreeMap::from([("readwrite".to_string(), "{}".to_string())]),
+            &BTreeSet::from(["readwrite".to_string()]),
             &BTreeSet::new(),
             &user,
             &user_credentials("5"),
@@ -6689,11 +6847,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_legacy_user_is_checkpointed_before_readd_and_secret_rotation() {
+    async fn retained_managed_user_is_checkpointed_before_readd_and_secret_rotation() {
         let sequence = Arc::new(AtomicUsize::new(0));
         let user = provisioning_user("app-user", "app-user-secret", "readwrite");
         let mut previous_user = owned_user_status(ProvisioningUserOwnershipState::Managed, "4");
-        previous_user.ownership = None;
         previous_user.state = ProvisioningItemState::Retained.as_str().to_string();
         let previous = ProvisioningStatus {
             users: vec![previous_user],
@@ -6729,8 +6886,10 @@ mod tests {
                         4 => {
                             assert_eq!(patch["metadata"]["resourceVersion"], "19");
                             latest_tenant.metadata.resource_version = Some("20".into());
-                            let change = &patch["status"]["provisioning"]["users"][0]["ownership"]
-                                ["pending"];
+                            let ownership =
+                                &patch["status"]["provisioning"]["users"][0]["ownership"];
+                            assert_eq!(ownership["principalEtag"], "user-revision");
+                            let change = &ownership["pending"];
                             assert_eq!(change["action"], "SetAccess");
                             assert_eq!(change["userEtag"], "user-revision");
                             assert_eq!(change["accessEtag"], "access-revision");
@@ -6821,7 +6980,7 @@ mod tests {
         let item = reconcile_user(
             &mut run,
             &client,
-            &BTreeMap::from([("readwrite".to_string(), "{}".to_string())]),
+            &BTreeSet::from(["readwrite".to_string()]),
             &BTreeSet::new(),
             &user,
             &user_credentials("5"),
@@ -6878,6 +7037,398 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_policy_requests_bind_the_original_caller_target_payload_and_revision() {
+        let tenant = provisioning_test_tenant(
+            provisioning_user("app-user", "app-user-secret", "managed"),
+            ProvisioningStatus::default(),
+        );
+        let client = RustfsAdminClient::new_with_base_url("http://127.0.0.1:1", "access", "secret");
+        let other = RustfsAdminClient::new_with_base_url("http://127.0.0.1:1", "other", "secret");
+        let document = |raw: &str| PolicyDocument {
+            raw: raw.into(),
+            normalized: normalize_canned_policy_document(raw).unwrap(),
+        };
+        let desired = document(r#"{"Statement":[{"Action":"s3:GetObject"}]}"#);
+        let equivalent = document(r#"{"Statement":[{"Action":["s3:GetObject"]}]}"#);
+        assert_eq!(desired.normalized, equivalent.normalized);
+        let initial = RustfsPolicySnapshot {
+            document: "{}".into(),
+            etag: Some("first".into()),
+        };
+        let pending =
+            policy_change(&tenant, &client, "managed", &desired, Some(&initial), None).unwrap();
+        let resume = |name: &str,
+                      caller: &RustfsAdminClient,
+                      doc: &PolicyDocument,
+                      live: Option<&RustfsPolicySnapshot>,
+                      change: &ProvisioningPolicyChange| {
+            policy_change(&tenant, caller, name, doc, live, Some(change))
+        };
+        assert_eq!(
+            resume("managed", &client, &desired, Some(&initial), &pending).as_ref(),
+            Some(&pending)
+        );
+        assert!(resume("managed", &other, &desired, Some(&initial), &pending).is_none());
+        assert!(resume("changed", &client, &desired, Some(&initial), &pending).is_none());
+        assert!(resume("managed", &client, &equivalent, Some(&initial), &pending).is_none());
+        assert!(resume("managed", &client, &desired, None, &pending).is_none());
+        let replacement = RustfsPolicySnapshot {
+            document: "{}".into(),
+            etag: Some("replacement".into()),
+        };
+        assert!(resume("managed", &client, &desired, Some(&replacement), &pending).is_none());
+        let mut changed = pending.clone();
+        changed.action = ProvisioningPolicyAction::Create;
+        assert!(resume("managed", &client, &desired, Some(&initial), &changed).is_none());
+        let mut changed = pending.clone();
+        changed.tenant_uid = "other-tenant".into();
+        assert!(resume("managed", &client, &desired, Some(&initial), &changed).is_none());
+        let mut changed = pending.clone();
+        changed.request_id = uuid::Uuid::nil().to_string();
+        assert!(resume("managed", &client, &desired, Some(&initial), &changed).is_none());
+        let next =
+            policy_change(&tenant, &client, "managed", &desired, Some(&initial), None).unwrap();
+        assert_ne!(pending.request_id, next.request_id);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PolicyRace {
+        Created,
+        Replaced,
+        Deleted,
+        ChangedAfterWrite,
+        ChangedReceipt,
+        MissingRevision,
+        MissingReceipt,
+        UnpublishedCreate,
+        UnpublishedUpdate,
+    }
+
+    async fn policy_race(race: PolicyRace) {
+        use axum::Json;
+        use http::Method;
+        use serde_json::json;
+        let initial = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::app-data/*"]}]});
+        let desired = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::app-data/*"]}]});
+        let other = json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:*"],"Resource":["arn:aws:s3:::app-data/*"]}]});
+        let absent = matches!(race, PolicyRace::Created | PolicyRace::UnpublishedCreate);
+        let publication = matches!(
+            race,
+            PolicyRace::UnpublishedCreate | PolicyRace::UnpublishedUpdate
+        );
+        let original_hash =
+            hash_document(&normalize_policy_document(&initial.to_string()).unwrap());
+        let config =
+            json!({"metadata":{"name":"policy-source"},"data":{"policy.json":desired.to_string()}});
+        let mut tenant = provisioning_test_tenant(
+            provisioning_user("app-user", "app-user-secret", "managed"),
+            ProvisioningStatus::default(),
+        );
+        let spec = ProvisioningPolicy {
+            name: "managed".into(),
+            document: PolicyDocumentSource {
+                config_map_key_ref: ConfigMapKeyReference {
+                    name: "policy-source".into(),
+                    key: "policy.json".into(),
+                },
+            },
+            ..Default::default()
+        };
+        tenant.spec.policies.push(spec.clone());
+        if !absent {
+            let mut previous = ProvisioningItemStatus::new(
+                "managed",
+                ProvisioningItemState::Ready,
+                Reason::ProvisioningConfigured.as_str(),
+            );
+            previous.last_applied_hash = Some(original_hash.clone());
+            previous.last_applied_generation = Some(2);
+            tenant
+                .status
+                .as_mut()
+                .unwrap()
+                .provisioning
+                .policies
+                .push(ProvisioningPolicyStatus {
+                    item: previous,
+                    pending: None,
+                });
+        }
+        let ctx = checkpoint_context_with_policy(tenant.clone(), Some(config.clone()));
+        let mut run = empty_run(&ctx, &tenant);
+        run.previous = tenant.status.as_ref().unwrap().provisioning.clone();
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback(
+            move |method: Method,
+                  uri: http::Uri,
+                  headers: http::HeaderMap,
+                  body: axum::body::Bytes| {
+                let (tx, reads, writes, initial, desired, other) = (
+                    tx.clone(),
+                    reads.clone(),
+                    writes.clone(),
+                    initial.clone(),
+                    desired.clone(),
+                    other.clone(),
+                );
+                async move {
+                    assert!(
+                        headers[http::header::AUTHORIZATION]
+                            .to_str()
+                            .unwrap()
+                            .starts_with("AWS4-HMAC-SHA256 Credential=access/")
+                    );
+                    if method == Method::GET {
+                        if uri.path().ends_with("/policies") {
+                            return Json(if absent && writes.load(Ordering::SeqCst) == 0 {
+                                json!({"policies":[]})
+                            } else {
+                                json!({"policies":[{"name":"policies/managed"}]})
+                            })
+                            .into_response();
+                        }
+                        assert_eq!(uri.path(), "/rustfs/admin/v5/policies/managed");
+                        if matches!(race, PolicyRace::MissingRevision) {
+                            return Json(json!({"name":"policies/managed","document":initial}))
+                                .into_response();
+                        }
+                        let (etag, document) = if writes.load(Ordering::SeqCst) > 0 {
+                            match race {
+                                PolicyRace::ChangedAfterWrite => ("written", other),
+                                PolicyRace::ChangedReceipt => ("replacement", desired),
+                                _ => ("written", desired),
+                            }
+                        } else if !absent && reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                            ("observed", initial)
+                        } else {
+                            match race {
+                                PolicyRace::Created | PolicyRace::Replaced => {
+                                    ("replacement", other)
+                                }
+                                PolicyRace::Deleted => {
+                                    return StatusCode::NOT_FOUND.into_response();
+                                }
+                                _ => ("observed", initial),
+                            }
+                        };
+                        return Json(
+                            json!({"name":"policies/managed","document":document,"etag":etag}),
+                        )
+                        .into_response();
+                    }
+                    let input: Value = serde_json::from_slice(&body).unwrap();
+                    let id = uri
+                        .query()
+                        .unwrap()
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("requestId="))
+                        .unwrap()
+                        .to_owned();
+                    tx.send((method.clone(), input["etag"].clone(), id))
+                        .unwrap();
+                    assert_eq!(input["document"], desired);
+                    if matches!(race, PolicyRace::MissingReceipt) {
+                        return Json(json!({"name":"policies/managed","builtIn":false}))
+                            .into_response();
+                    }
+                    let attempt = writes.fetch_add(1, Ordering::SeqCst);
+                    if publication && attempt < 2 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if (matches!(race, PolicyRace::Created) && method == Method::POST)
+                        || (matches!(race, PolicyRace::Replaced | PolicyRace::Deleted)
+                            && method == Method::PATCH
+                            && input["etag"] == "observed")
+                    {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    Json(json!({"name":"policies/managed","etag":"written","builtIn":false}))
+                        .into_response()
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = RustfsAdminClient::new_with_base_url(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "access",
+            "secret",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut policies = load_live_policies(&client, &tenant).await.unwrap();
+        let result = reconcile_policy(&mut run, &client, &mut policies, &spec)
+            .await
+            .unwrap();
+        let expected = if absent {
+            (Method::POST, Value::Null)
+        } else {
+            (Method::PATCH, json!("observed"))
+        };
+        if publication {
+            assert_eq!(result.state, ProvisioningItemState::Pending.as_str());
+            let first = calls.try_recv().unwrap();
+            assert_eq!((first.0.clone(), first.1.clone()), expected);
+            let mut restored = run
+                .checkpoint
+                .take()
+                .expect("request saved before writing")
+                .tenant;
+            let saved = &restored.status.as_ref().unwrap().provisioning.policies[0];
+            assert_eq!(saved.pending, result.pending);
+            assert_eq!(saved.pending.as_ref().unwrap().request_id, first.2);
+            for expected in [ProvisioningItemState::Pending, ProvisioningItemState::Ready] {
+                let ctx = checkpoint_context_with_policy(restored.clone(), Some(config.clone()));
+                let mut resumed = empty_run(&ctx, &restored);
+                resumed.previous = restored.status.as_ref().unwrap().provisioning.clone();
+                let mut policies = load_live_policies(&client, &restored).await.unwrap();
+                assert_eq!(policies["managed"].etag.as_deref(), Some("written"));
+                let item = reconcile_policy(&mut resumed, &client, &mut policies, &spec)
+                    .await
+                    .unwrap();
+                assert_eq!(item.state, expected.as_str(), "{race:?}");
+                assert_eq!(calls.try_recv().unwrap(), first);
+                if expected == ProvisioningItemState::Ready {
+                    assert_eq!(item.last_applied_hash, item.desired_hash);
+                    assert!(item.pending.is_none());
+                } else {
+                    assert_eq!(item.pending.as_ref().unwrap().request_id, first.2);
+                }
+                restored.status.as_mut().unwrap().provisioning.policies = vec![item];
+            }
+            assert!(calls.try_recv().is_err());
+            server.abort();
+            return;
+        }
+        if !matches!(race, PolicyRace::MissingRevision) {
+            let (method, etag, _) = calls.try_recv().unwrap();
+            assert_eq!((method, etag), expected, "{race:?}");
+        }
+        assert!(calls.try_recv().is_err());
+        assert_ne!(
+            result.state,
+            ProvisioningItemState::Ready.as_str(),
+            "{race:?}"
+        );
+        if !matches!(race, PolicyRace::MissingReceipt) {
+            assert_eq!(result.reason, Reason::PolicyConflict.as_str(), "{race:?}");
+        }
+        assert_eq!(
+            policies
+                .get("managed")
+                .map(|policy| hash_document(&policy.document)),
+            (!absent).then_some(original_hash.clone())
+        );
+        assert_eq!(result.last_applied_hash, (!absent).then_some(original_hash));
+        assert_eq!(result.last_applied_generation, (!absent).then_some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_publication_requires_the_original_create_request() {
+        policy_race(PolicyRace::UnpublishedCreate).await;
+    }
+
+    #[tokio::test]
+    async fn policy_publication_requires_the_original_update_request() {
+        policy_race(PolicyRace::UnpublishedUpdate).await;
+    }
+
+    #[tokio::test]
+    async fn policy_create_cannot_replace_a_concurrent_owner() {
+        policy_race(PolicyRace::Created).await;
+    }
+
+    #[tokio::test]
+    async fn policy_update_cannot_refresh_a_concurrent_revision() {
+        policy_race(PolicyRace::Replaced).await;
+    }
+
+    #[tokio::test]
+    async fn policy_update_cannot_recreate_a_deleted_policy() {
+        policy_race(PolicyRace::Deleted).await;
+    }
+
+    #[tokio::test]
+    async fn policy_readback_must_match_both_receipt_and_desired_document() {
+        policy_race(PolicyRace::ChangedAfterWrite).await;
+        policy_race(PolicyRace::ChangedReceipt).await;
+    }
+
+    #[tokio::test]
+    async fn policy_write_requires_the_observed_revision_and_a_complete_receipt() {
+        policy_race(PolicyRace::MissingRevision).await;
+        policy_race(PolicyRace::MissingReceipt).await;
+    }
+
+    #[tokio::test]
+    async fn a_recreated_user_with_the_same_key_cannot_receive_managed_access_or_credentials() {
+        use serde_json::json;
+        let writes = Arc::new(AtomicUsize::new(0));
+        let observed = writes.clone();
+        let app = Router::new().fallback(move |method: http::Method| {
+            let observed = observed.clone();
+            async move {
+                if method != http::Method::GET {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut user = user_response("");
+                user.0["etag"] = json!("recreated");
+                user.0["accessEtag"] = json!("replacement-access");
+                user
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = RustfsAdminClient::new_with_base_url(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "access",
+            "secret",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let user = provisioning_user("app-user", "app-user-secret", "read");
+        let policies = BTreeSet::from(["read".into()]);
+        for version in ["5", "6"] {
+            let previous = owned_user_status(ProvisioningUserOwnershipState::Managed, "5");
+            let tenant = provisioning_test_tenant(
+                user.clone(),
+                ProvisioningStatus {
+                    users: vec![previous.clone()],
+                    ..Default::default()
+                },
+            );
+            let ctx = checkpoint_context(tenant.clone());
+            let mut run = empty_run(&ctx, &tenant);
+            run.previous.users.push(previous.clone());
+            let item = reconcile_user(
+                &mut run,
+                &client,
+                &policies,
+                &BTreeSet::new(),
+                &user,
+                &user_credentials(version),
+            )
+            .await;
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            assert_eq!(item.reason, Reason::UserOwnershipConflict.as_str());
+            assert_eq!(item.ownership, previous.ownership);
+            assert!(run.checkpoint.is_none());
+        }
+        server.abort();
+    }
+
+    fn test_policy_create() -> ProvisioningPolicyChange {
+        ProvisioningPolicyChange {
+            action: ProvisioningPolicyAction::Create,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            policy_name: "tenant-policy".into(),
+            tenant_uid: "tenant-uid-a".into(),
+            caller_hash: String::new(),
+            document_hash: String::new(),
+            etag: None,
+        }
+    }
+
     #[tokio::test]
     async fn apply_policy_preserves_document_semantics() {
         let raw = r#"{
@@ -6907,7 +7458,7 @@ mod tests {
                         *c.body.lock().await =
                             String::from_utf8(body_bytes.to_vec()).expect("body should be UTF-8");
 
-                        axum::Json(serde_json::json!({"name":"policies/tenant-policy"}))
+                        axum::Json(serde_json::json!({"name":"policies/tenant-policy","etag":"written","builtIn":false}))
                     },
                 ),
             )
@@ -6917,7 +7468,7 @@ mod tests {
                     let live_document = live_document.clone();
                     async move {
                         if c.body.lock().await.is_empty(){return StatusCode::NOT_FOUND.into_response();}
-                        axum::Json(serde_json::json!({"name":"policies/tenant-policy","document":serde_json::from_str::<Value>(&live_document).unwrap()})).into_response()
+                        axum::Json(serde_json::json!({"name":"policies/tenant-policy","etag":"written","builtIn":false,"document":serde_json::from_str::<Value>(&live_document).unwrap()})).into_response()
                     }
                 }),
             )
@@ -6935,7 +7486,7 @@ mod tests {
             RustfsAdminClient::new_with_base_url(format!("http://{addr}"), "access", "secret");
         let mut live_policies = BTreeMap::new();
 
-        let applied_hash = apply_policy(&client, &mut live_policies, "tenant-policy", raw)
+        let applied_hash = apply_policy(&client, &mut live_policies, &test_policy_create(), raw)
             .await
             .expect("policy should apply");
 
@@ -6946,9 +7497,10 @@ mod tests {
         assert_eq!(
             applied_hash,
             hash_document(
-                live_policies
+                &live_policies
                     .get("tenant-policy")
                     .expect("live policy should be cached")
+                    .document
             )
         );
         server.abort();
@@ -6979,7 +7531,7 @@ mod tests {
         let mut live_policies = BTreeMap::new();
         let raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#;
 
-        let error = apply_policy(&client, &mut live_policies, "tenant-policy", raw)
+        let error = apply_policy(&client, &mut live_policies, &test_policy_create(), raw)
             .await
             .expect_err("RustFS policy parse error should fail provisioning");
 
@@ -7241,7 +7793,6 @@ mod tests {
         )
         .expect("policy should normalize");
         let desired_hash = hash_document(&live_document);
-        let live_policies = BTreeMap::from([("app-policy".to_string(), live_document)]);
         let mut previous = ProvisioningItemStatus::new(
             "app-policy",
             ProvisioningItemState::Ready,
@@ -7255,14 +7806,8 @@ mod tests {
             Reason::ProvisioningConfigured.as_str(),
         );
 
-        let item = finalize_policy_item_status(
-            item,
-            Some(&previous),
-            "app-policy",
-            desired_hash.clone(),
-            &live_policies,
-            Some(8),
-        );
+        let item =
+            finalize_policy_item_status(item, Some(&previous), desired_hash.clone(), Some(8));
 
         assert_eq!(item.desired_hash.as_deref(), Some(desired_hash.as_str()));
         assert_eq!(
@@ -9562,7 +10107,7 @@ mod tests {
         let plan = prepare_user_reconcile(
             &mut run,
             &client,
-            &BTreeMap::new(),
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &pending,
             &user,
@@ -9592,6 +10137,7 @@ mod tests {
     struct TierCapture {
         tiers: Arc<Mutex<String>>,
         add_status: Arc<AtomicUsize>,
+        edit_status: Arc<AtomicUsize>,
         list_status: Arc<AtomicUsize>,
         adds: Arc<Mutex<Vec<(String, Value)>>>,
         edits: Arc<Mutex<Vec<(String, Value)>>>,
@@ -9640,6 +10186,10 @@ mod tests {
             axum::http::Method::PATCH => {
                 assert!(query.contains("updateMask=credentials"));
                 capture.edits.lock().await.push((path, json()));
+                let status = capture.edit_status.load(Ordering::SeqCst);
+                if status != 0 {
+                    return StatusCode::from_u16(status as u16).unwrap().into_response();
+                }
                 tier_write_response()
             }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -9880,6 +10430,40 @@ mod tests {
         );
         assert_eq!(item.observed_secret_resource_version.as_deref(), Some("6"));
         assert_eq!(item.last_applied_generation, Some(3));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tier_edit_conflict_keeps_the_observed_revision_and_previous_ownership() {
+        let capture = TierCapture::default();
+        *capture.tiers.lock().await = live_cold_tier("tenant-a/", "tier-access");
+        let (client, server) = tier_test_client(capture.clone(), None).await;
+        let observed = client.list_tiers().await.unwrap().pop().unwrap();
+        *capture.tiers.lock().await =
+            live_cold_tier("tenant-a/", "other").replace("revision", "replacement");
+        capture.edit_status.store(409, Ordering::SeqCst);
+        let ctx = empty_kube_context();
+        let tenant = tier_test_tenant(Some(owned_tier_status("5")));
+        let mut run = tier_run(&ctx, &tenant);
+        let item = reconcile_tier(
+            &mut run,
+            &client,
+            &cold_tier(),
+            Some(&observed),
+            Ok(tier_credentials("6")),
+        )
+        .await;
+        let edits = capture.edits.lock().await;
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].1["etag"], "revision");
+        assert!(capture.adds.lock().await.is_empty());
+        assert_eq!(item.state, ProvisioningItemState::Failed.as_str());
+        assert_eq!(item.observed_secret_resource_version.as_deref(), Some("5"));
+        assert_eq!(
+            item.last_applied_credential_etag.as_deref(),
+            Some("credential-1")
+        );
+        assert_eq!(item.last_applied_generation, Some(2));
         server.abort();
     }
 
