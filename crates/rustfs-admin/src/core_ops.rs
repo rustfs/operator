@@ -85,7 +85,7 @@ impl RustfsAdminClient {
         let builder = match method {
             "GET" => http_client.get(url),
             "POST" => http_client.post(url),
-            "PUT" => http_client.put(url),
+            "PATCH" => http_client.patch(url),
             "DELETE" => http_client.delete(url),
             _ => return Err(RustfsClientError::RequestBuildFailed),
         }

@@ -192,27 +192,10 @@ fn storage_metrics_from_info(info: &RustfsServerInfo) -> TenantStorageMetrics {
         })
         .unwrap_or_default();
 
-    let mut healing_drives = 0u64;
-    let mut raw_capacity_bytes = 0u64;
-    let mut raw_used_bytes = 0u64;
-    let mut pool_usage_bytes = 0u64;
-
-    if let Some(pools) = &info.pools {
-        for sets in pools.values() {
-            for set in sets.values() {
-                healing_drives = healing_drives.saturating_add(set.heal_disks);
-                raw_capacity_bytes = raw_capacity_bytes.saturating_add(set.raw_capacity);
-                raw_used_bytes = raw_used_bytes.saturating_add(set.raw_usage);
-                pool_usage_bytes = pool_usage_bytes.saturating_add(set.usage);
-            }
-        }
-    }
-
-    let object_usage_bytes = info
-        .usage
-        .as_ref()
-        .map(|usage| usage.size)
-        .unwrap_or(pool_usage_bytes);
+    let healing_drives = info.storage.heal_disks;
+    let raw_capacity_bytes = info.storage.raw_capacity;
+    let raw_used_bytes = info.storage.raw_usage;
+    let object_usage_bytes = info.usage.as_ref().map_or(0, |usage| usage.size);
 
     TenantStorageMetrics {
         online_drives,
@@ -222,7 +205,8 @@ fn storage_metrics_from_info(info: &RustfsServerInfo) -> TenantStorageMetrics {
         raw_used_bytes,
         object_usage_bytes,
         write_quorum_drives,
-        healthy: online_drives > 0
+        healthy: !info.partial
+            && online_drives > 0
             && offline_drives == 0
             && healing_drives == 0
             && (write_quorum_drives == 0 || online_drives >= write_quorum_drives),
@@ -259,24 +243,9 @@ mod tests {
     use crate::sts::rustfs_client::{
         RustfsErasureBackend, RustfsErasureSetInfo, RustfsServerUsage,
     };
-    use std::collections::BTreeMap;
 
     #[test]
     fn storage_metrics_capture_capacity_healing_and_quorum() {
-        let mut sets = BTreeMap::new();
-        sets.insert(
-            "0".to_string(),
-            RustfsErasureSetInfo {
-                raw_usage: 100,
-                raw_capacity: 400,
-                usage: 70,
-                heal_disks: 1,
-                ..Default::default()
-            },
-        );
-        let mut pools = BTreeMap::new();
-        pools.insert("0".to_string(), sets);
-
         let info = RustfsServerInfo {
             usage: Some(RustfsServerUsage { size: 80 }),
             backend: Some(RustfsErasureBackend {
@@ -286,7 +255,13 @@ mod tests {
                 total_sets: vec![1],
                 drives_per_set: vec![4],
             }),
-            pools: Some(pools),
+            storage: RustfsErasureSetInfo {
+                raw_usage: 100,
+                raw_capacity: 400,
+                heal_disks: 1,
+                ..Default::default()
+            },
+            partial: false,
             servers: Vec::new(),
         };
 

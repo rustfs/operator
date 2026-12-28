@@ -55,7 +55,6 @@ pub(super) struct PoolLifecycleDecision {
 
 struct MatchedRustfsPool {
     item: RustfsPoolListItem,
-    expected_cmd_line: String,
     expected_endpoint_set_hash: String,
 }
 
@@ -329,7 +328,7 @@ async fn reconcile_pool_operation(
     existing: Option<&PoolDecommissionStatus>,
 ) -> PoolLifecycleDecision {
     let pool_id = matched_pool.item.id.to_string();
-    let observed = match client.pool_status_by_id(&pool_id).await {
+    let observed = match client.pool_status(&matched_pool.item).await {
         Ok(status) => status,
         Err(error) => {
             return retriable_decision(
@@ -343,7 +342,6 @@ async fn reconcile_pool_operation(
     let mut status = match decommission_status_from_rustfs(
         request,
         &observed,
-        &matched_pool.expected_cmd_line,
         &matched_pool.expected_endpoint_set_hash,
     ) {
         Ok(status) => status,
@@ -367,7 +365,7 @@ async fn reconcile_pool_operation(
         );
     }
     if observed.decommission.is_none()
-        && (matched_pool.item.decommission.is_some() || matched_pool.item.status != "active")
+        && (matched_pool.item.decommission.is_some() || matched_pool.item.status != "CONFIGURED")
     {
         return retriable_decision(
             request,
@@ -379,7 +377,7 @@ async fn reconcile_pool_operation(
     if cancel_without_decommission_info_is_noop(request, observed.decommission.as_ref()) {
         return active_lifecycle_decision();
     }
-    matched_pool.item.decommission = observed.decommission;
+    matched_pool.item = observed;
     let submit = match request.action {
         DecommissionAction::Start => {
             match should_start_decommission(bound, &matched_pool.item, request) {
@@ -414,12 +412,12 @@ async fn reconcile_pool_operation(
                 status.completed_at = None;
                 status.progress = None;
                 (
-                    client.start_pool_decommission_by_id(&pool_id).await,
+                    client.start_pool_decommission(&matched_pool.item).await,
                     "RustfsDecommissionStartFailed",
                 )
             }
             DecommissionAction::Cancel => (
-                client.cancel_pool_decommission_by_id(&pool_id).await,
+                client.cancel_pool_decommission(&matched_pool.item).await,
                 "RustfsDecommissionCancelFailed",
             ),
         };
@@ -481,7 +479,7 @@ async fn find_rustfs_pool(
 
     let mut matches = pools
         .into_iter()
-        .filter(|item| same_cmd_line(&item.cmd_line, &expected_cmd_line))
+        .filter(|item| item.endpoint_set_hash == expected_endpoint_set_hash)
         .collect::<Vec<_>>();
 
     if matches.len() > 1 {
@@ -496,7 +494,6 @@ async fn find_rustfs_pool(
         .pop()
         .map(|item| MatchedRustfsPool {
             item,
-            expected_cmd_line: expected_cmd_line.clone(),
             expected_endpoint_set_hash,
         })
         .ok_or_else(|| {
@@ -533,23 +530,11 @@ pub(super) fn expected_pool_cmd_line(
     Ok(tenant.rustfs_pool_volume_spec(pool, scheme, namespace, cluster_domain))
 }
 
-pub(super) fn same_cmd_line(left: &str, right: &str) -> bool {
-    left.trim() == right.trim()
-}
-
 fn validate_rustfs_pool_identity(
     status: &RustfsPoolStatus,
-    expected_cmd_line: &str,
     expected_endpoint_set_hash: &str,
 ) -> Result<(), String> {
-    if !same_cmd_line(&status.cmd_line, expected_cmd_line) {
-        return Err(format!(
-            "RustFS status cmdline '{}' does not match expected cmdline '{}'",
-            status.cmd_line, expected_cmd_line
-        ));
-    }
-
-    let observed_hash = endpoint_set_hash(&status.cmd_line);
+    let observed_hash = &status.endpoint_set_hash;
     if observed_hash != expected_endpoint_set_hash {
         return Err(format!(
             "RustFS endpoint set hash '{}' does not match expected hash '{}'",
@@ -622,7 +607,7 @@ async fn verify_decommissioned_pool_for_cleanup(
         )));
     }
 
-    let rustfs_status = match client.pool_status_by_id(&pool_id).await {
+    let rustfs_status = match client.pool_status(&matched_pool.item).await {
         Ok(status) => status,
         Err(error) => {
             return Err(Box::new(cleanup_retriable_decision(
@@ -649,7 +634,6 @@ async fn verify_decommissioned_pool_for_cleanup(
     let status = decommission_status_from_rustfs(
         &request,
         &rustfs_status,
-        &matched_pool.expected_cmd_line,
         &matched_pool.expected_endpoint_set_hash,
     )
     .map_err(|message| {
@@ -694,7 +678,7 @@ fn should_start_decommission(
     }
     Err(format!(
         "RustFS already reports pool '{}' as decommissioning before request '{}' was observed",
-        pool_item.cmd_line, request.request_id
+        pool_item.name, request.request_id
     ))
 }
 
@@ -726,15 +710,14 @@ fn decommission_started_after_request(
 fn decommission_status_from_rustfs(
     request: &DecommissionRequest,
     status: &RustfsPoolStatus,
-    expected_cmd_line: &str,
     expected_endpoint_set_hash: &str,
 ) -> Result<PoolDecommissionStatus, String> {
-    validate_rustfs_pool_identity(status, expected_cmd_line, expected_endpoint_set_hash)?;
+    validate_rustfs_pool_identity(status, expected_endpoint_set_hash)?;
     let info = status.decommission.as_ref();
     Ok(PoolDecommissionStatus {
         request_id: Some(request.request_id.clone()),
         rustfs_pool_id: Some(status.id.to_string()),
-        endpoint_set_hash: Some(endpoint_set_hash(&status.cmd_line)),
+        endpoint_set_hash: Some(status.endpoint_set_hash.clone()),
         phase: Some(decommission_phase(info)),
         started_at: info.and_then(|info| info.start_time.clone()),
         last_poll_time: Some(now_rfc3339()),
@@ -1178,7 +1161,7 @@ fn existing_pool_status<'a>(
         .find(|status| status.name.as_deref() == Some(pool_name) || status.ss_name == ss_name)
 }
 
-fn endpoint_set_hash(cmd_line: &str) -> String {
+pub(super) fn endpoint_set_hash(cmd_line: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(cmd_line.as_bytes());
     format!("sha256:{}", hex::encode(hasher.finalize()))
@@ -1472,12 +1455,10 @@ mod tests {
     fn decommission_started_after_request_uses_rustfs_start_time() {
         let pool_item = RustfsPoolListItem {
             id: 1,
-            cmd_line: "pool-a".to_string(),
-            last_update: "2026-05-20T00:00:05Z".to_string(),
-            total_size: None,
-            current_size: None,
-            used_size: None,
-            used: None,
+            name: "pools/one".into(),
+            endpoint_set_hash: endpoint_set_hash("pool-a"),
+            snapshot_etag: "snapshot".into(),
+
             status: "running".to_string(),
             decommission: Some(RustfsPoolDecommissionInfo {
                 start_time: Some("2026-05-20T00:00:05Z".to_string()),
@@ -1500,12 +1481,10 @@ mod tests {
     fn running_decommission_before_request_is_not_adopted() {
         let pool_item = RustfsPoolListItem {
             id: 1,
-            cmd_line: "pool-a".to_string(),
-            last_update: "2026-05-20T00:00:00Z".to_string(),
-            total_size: None,
-            current_size: None,
-            used_size: None,
-            used: None,
+            name: "pools/one".into(),
+            endpoint_set_hash: endpoint_set_hash("pool-a"),
+            snapshot_etag: "snapshot".into(),
+
             status: "running".to_string(),
             decommission: Some(RustfsPoolDecommissionInfo {
                 start_time: Some("2026-05-20T00:00:00Z".to_string()),
@@ -1528,16 +1507,13 @@ mod tests {
         MatchedRustfsPool {
             item: RustfsPoolListItem {
                 id: 1,
-                cmd_line: "pool-a".to_string(),
-                last_update: "2026-05-20T00:00:10Z".to_string(),
-                total_size: None,
-                current_size: None,
-                used_size: None,
-                used: None,
-                status: "active".to_string(),
+                name: "pools/one".into(),
+                endpoint_set_hash: endpoint_set_hash("pool-a"),
+                snapshot_etag: "snapshot".into(),
+
+                status: "CONFIGURED".to_string(),
                 decommission: None,
             },
-            expected_cmd_line: "pool-a".to_string(),
             expected_endpoint_set_hash: endpoint_set_hash("pool-a"),
         }
     }
@@ -1582,20 +1558,20 @@ mod tests {
             let response = response.lock().unwrap().clone();
             async move {
                 if method == Method::POST {
-                    if uri.path().ends_with("/cancel") {
+                    if uri.path().ends_with(":cancel") {
                         // The server received cancel, but its acknowledgement never arrived.
                         return std::future::pending().await;
                     }
-                    return StatusCode::OK.into_response();
+                    return Json(json!({"name":"decommissions/current","pools":["pools/one"],"etag":"running","progress":{"state":"RUNNING"}})).into_response();
                 }
                 match response {
-                    Some(pool) => Json(json!({"pool":pool})).into_response(),
+                    Some(pool) => Json(json!({"snapshotEtag":"snapshot","pools":[pool],"decommissionStatus":{"state":"AVAILABLE"}})).into_response(),
                     None => StatusCode::NOT_FOUND.into_response(),
                 }
             }
         });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let status = "/rustfs/admin/v3/pools/status?by-id=true&pool=1";
+        let status = "/rustfs/admin/v5/pools?pageSize=100&view=OPERATIONS";
         let start = start_request("pool-a");
         let run = |request, previous| {
             reconcile_pool_operation(&client, matched_pool(), request, previous)
@@ -1607,13 +1583,15 @@ mod tests {
         assert!(unavailable.skip_workload_reconcile);
         assert_eq!(unavailable.state, PoolLifecycleState::Decommissioning);
 
-        let mut pool = json!({"id":1, "cmdline":"pool-a", "lastUpdate":"2026-05-20T00:00:10Z"});
+        let mut pool = json!({"poolIndex":1,"name":"pools/one","state":"CONFIGURED","endpointSetHash":endpoint_set_hash("pool-a")});
         *reply.lock().unwrap() = Some(pool.clone());
         let submitted = run(&start, unavailable.decommission.as_ref()).await;
         assert_eq!(requests.try_recv().unwrap(), status);
-        assert_eq!(
-            requests.try_recv().unwrap(),
-            "/rustfs/admin/v3/pools/decommission?by-id=true&pool=1"
+        assert!(
+            requests
+                .try_recv()
+                .unwrap()
+                .starts_with("/rustfs/admin/v5/decommissions?requestId=")
         );
         *reply.lock().unwrap() = None;
         let lost = run(&start, submitted.decommission.as_ref()).await;
@@ -1627,7 +1605,8 @@ mod tests {
             Some(PoolDecommissionPhase::Pending)
         );
 
-        pool["decommissionInfo"] = json!({"startTime":"2026-05-20T00:00:10Z"});
+        pool["state"] = json!("DECOMMISSIONING");
+        pool["decommission"] = json!({"name":"decommissions/current","pools":["pools/one"],"etag":"running","progress":{"state":"RUNNING","startTime":"2026-05-20T00:00:10Z"}});
         *reply.lock().unwrap() = Some(pool.clone());
         let running = run(&start, pending.decommission.as_ref()).await;
         assert_eq!(requests.try_recv().unwrap(), status);
@@ -1641,13 +1620,14 @@ mod tests {
         assert_eq!(requests.try_recv().unwrap(), status);
         assert_eq!(
             requests.try_recv().unwrap(),
-            "/rustfs/admin/v3/pools/cancel?by-id=true&pool=1"
+            "/rustfs/admin/v5/decommissions/current:cancel"
         );
         assert!(timeout.decommission.as_ref().unwrap().last_error.is_some());
         let retry = run(&cancel, timeout.decommission.as_ref()).await;
         assert_eq!(requests.try_recv().unwrap(), status);
         assert!(requests.try_recv().is_err());
-        pool["decommissionInfo"]["canceled"] = json!(true);
+        pool["state"] = json!("CONFIGURED");
+        pool["decommission"]["progress"]["state"] = json!("CANCELLED");
         *reply.lock().unwrap() = Some(pool);
         let canceled = run(&cancel, retry.decommission.as_ref()).await;
         assert_eq!(requests.try_recv().unwrap(), status);
@@ -1668,8 +1648,10 @@ mod tests {
         };
         let status = RustfsPoolStatus {
             id: 1,
-            cmd_line: "pool-a".to_string(),
-            last_update: "2026-05-20T00:00:10Z".to_string(),
+            name: "pools/one".into(),
+            endpoint_set_hash: endpoint_set_hash("pool-a"),
+            snapshot_etag: "snapshot".into(),
+            status: "CONFIGURED".into(),
             decommission: None,
         };
 
@@ -1695,8 +1677,10 @@ mod tests {
         };
         let status = RustfsPoolStatus {
             id: 1,
-            cmd_line: "pool-a".to_string(),
-            last_update: "2026-05-20T00:00:10Z".to_string(),
+            name: "pools/one".into(),
+            endpoint_set_hash: endpoint_set_hash("pool-a"),
+            snapshot_etag: "snapshot".into(),
+            status: "CONFIGURED".into(),
             decommission: None,
         };
 

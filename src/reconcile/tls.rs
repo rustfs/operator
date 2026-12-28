@@ -542,11 +542,10 @@ async fn reconcile_cert_manager_tls(
         }
         if entry.default
             && !config.require_san_match
-            && let Some(name) = management_tls_dns_name(&san_budget)
             && let Err(failure) = validate_tls_secret_san_match_with_budget(
                 &secret_name,
                 &cert_bytes,
-                &[name],
+                &[management_tls_dns_name(&san_budget)],
                 &mut runtime_budget,
             )
         {
@@ -1497,10 +1496,7 @@ mod san_budget {
             } else if include_generated {
                 status.merge(generated)?;
             }
-            if entry.default
-                && (config.is_internode_https_enabled() || !include_generated)
-                && tenant.spec.uses_management_endpoint()
-            {
+            if entry.default && (config.is_internode_https_enabled() || !include_generated) {
                 status.add_name(&tenant.management_service_fqdn(namespace, cluster_domain))?;
             }
             validate_list(
@@ -1518,18 +1514,12 @@ mod san_budget {
                 add_status_copy(&mut status_bytes, &mut status_name_copies, status)?;
             }
 
-            if entry.cert_manager.manage_certificate
-                && entry.default
-                && !include_generated
-                && (config.is_internode_https_enabled() || tenant.spec.uses_management_endpoint())
-            {
+            if entry.cert_manager.manage_certificate && entry.default && !include_generated {
                 coverage_lookups = checked_add(coverage_lookups, custom.names)?;
                 if config.is_internode_https_enabled() {
                     coverage_lookups = checked_add(coverage_lookups, required.names)?;
                 }
-                if tenant.spec.uses_management_endpoint() {
-                    coverage_lookups = checked_add(coverage_lookups, 1)?;
-                }
+                coverage_lookups = checked_add(coverage_lookups, 1)?;
             }
             if config.require_san_match {
                 coverage_lookups = checked_add(coverage_lookups, status.names)?;
@@ -1721,9 +1711,7 @@ mod san_budget {
         ] {
             estimate.add_name(&name)?;
         }
-        if tenant.spec.uses_management_endpoint() {
-            estimate.add_name(&tenant.management_service_fqdn(namespace, cluster_domain))?;
-        }
+        estimate.add_name(&tenant.management_service_fqdn(namespace, cluster_domain))?;
         add_pod_names(&mut estimate, tenant, namespace, cluster_domain, false)?;
         Ok(estimate)
     }
@@ -1858,11 +1846,8 @@ mod san_budget {
 
         #[test]
         fn generated_name_estimate_conservatively_covers_serialized_output() {
-            use crate::types::v1alpha1::tenant::AdminApiEndpoint;
-
             let mut tenant = crate::tests::create_test_tenant(None, None);
             tenant.metadata.name = Some("tenant-a".to_string());
-            tenant.spec.admin_api_endpoint = Some(AdminApiEndpoint::Management);
             for servers in [101, 1000, 8192] {
                 tenant.spec.pools[0].servers = servers;
                 let budget = token(&tenant, "storage", cluster_dns::DEFAULT_CLUSTER_DOMAIN);
@@ -2045,9 +2030,6 @@ fn validate_managed_certificate_san_config(
     }
 
     let management_name = management_tls_dns_name(san_budget);
-    if !config.is_internode_https_enabled() && management_name.is_none() {
-        return Ok(());
-    }
     let configured_names =
         certificate_dns_names(san_budget, &entry.cert_manager, &entry.hosts, false)
             .into_iter()
@@ -2056,14 +2038,12 @@ fn validate_managed_certificate_san_config(
         configured_names.iter().map(String::as_str),
         "configured TLS DNS names",
     )?;
-    if let Some(name) = management_name
-        && !configured_coverage.covers(&name)
-    {
+    if !configured_coverage.covers(&management_name) {
         return Err(TlsValidationFailure {
             reason: Reason::CertificateInvalid,
             message: format!(
-                "spec.tls certificate '{}' must cover management DNS name '{}' when adminApiEndpoint=management",
-                entry.name, name
+                "spec.tls certificate '{}' must cover management DNS name '{}' for Admin API v5",
+                entry.name, management_name
             ),
         });
     }
@@ -2109,16 +2089,15 @@ fn san_validation_dns_names(
         names.extend(generated_dns_names(san_budget));
     }
     if entry.default {
-        names.extend(management_tls_dns_name(san_budget));
+        names.insert(management_tls_dns_name(san_budget));
     }
     names.into_iter().collect()
 }
 
-fn management_tls_dns_name(san_budget: &ValidatedTlsSanBudget<'_>) -> Option<String> {
-    let tenant = san_budget.tenant();
-    tenant.spec.uses_management_endpoint().then(|| {
-        tenant.management_service_fqdn(san_budget.namespace(), san_budget.cluster_domain())
-    })
+fn management_tls_dns_name(san_budget: &ValidatedTlsSanBudget<'_>) -> String {
+    san_budget
+        .tenant()
+        .management_service_fqdn(san_budget.namespace(), san_budget.cluster_domain())
 }
 
 fn required_tls_dns_names(san_budget: &ValidatedTlsSanBudget<'_>) -> Vec<String> {
@@ -2158,7 +2137,7 @@ fn generated_dns_names(san_budget: &ValidatedTlsSanBudget<'_>) -> Vec<String> {
     let tenant_name = tenant.name();
     let io_service = format!("{tenant_name}-io");
     let headless_service = tenant.headless_service_name();
-    names.extend(management_tls_dns_name(san_budget));
+    names.insert(management_tls_dns_name(san_budget));
     names.insert(format!("{io_service}.{namespace}.svc"));
     names.insert(cluster_dns::service_fqdn(
         &io_service,
@@ -3948,6 +3927,7 @@ S2+cuFyHX+xgTPNxiG9zUDrgtXds/63ePISjIADAUvsmI97k96E6jdcgB9MmWdJj
             dns_names,
             Some(vec![
                 "custom.storage.svc".to_string(),
+                "tenant-a-console.storage.svc.cluster.local".to_string(),
                 "tenant-a-hl.storage.svc".to_string(),
                 "tenant-a-hl.storage.svc.cluster.local".to_string(),
                 "tenant-a-io.storage.svc".to_string(),
@@ -4289,6 +4269,7 @@ S2+cuFyHX+xgTPNxiG9zUDrgtXds/63ePISjIADAUvsmI97k96E6jdcgB9MmWdJj
             cert_manager: CertManagerTlsConfig {
                 manage_certificate: true,
                 include_generated_dns_names: Some(false),
+                dns_names: vec!["tenant-a-console.storage.svc.cluster.local".to_string()],
                 ..Default::default()
             },
             legacy: false,
@@ -4334,6 +4315,7 @@ S2+cuFyHX+xgTPNxiG9zUDrgtXds/63ePISjIADAUvsmI97k96E6jdcgB9MmWdJj
                 manage_certificate: true,
                 include_generated_dns_names: Some(false),
                 dns_names: vec![
+                    "prod-rustfs-console.mse.svc.k8s.mse.cloud".to_string(),
                     "prod-rustfs-hl.mse.svc.k8s.mse.cloud".to_string(),
                     "*.prod-rustfs-hl.mse.svc.k8s.mse.cloud".to_string(),
                 ],

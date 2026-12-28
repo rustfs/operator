@@ -16,11 +16,10 @@
 
 use hmac::{Hmac, Mac};
 use reqwest::StatusCode;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 
-use super::{RustfsClientError, RustfsTier, RustfsTierConfig};
+use super::RustfsClientError;
 
 /// Encode an `application/x-www-form-urlencoded` request body.
 pub(super) fn build_form_body(params: &[(&str, &str)]) -> String {
@@ -142,61 +141,6 @@ pub(super) fn bucket_conflict_kind(status: StatusCode, body: &str) -> Option<Buc
     } else {
         None
     }
-}
-
-pub(super) fn extract_canned_policy_document(body: &str) -> Result<String, RustfsClientError> {
-    let value = serde_json::from_str::<Value>(body)
-        .map_err(|_| RustfsClientError::InvalidPolicyDocument)?;
-    let policy = value.get("policy").unwrap_or(&value);
-
-    serde_json::to_string(policy).map_err(|_| RustfsClientError::InvalidPolicyDocument)
-}
-
-/// Parses `GET /rustfs/admin/v3/tier`, an array of `{"type": "<t>", "<t>": {"name": ..}}`
-/// entries where the backend object is keyed by the tier type. `secretKey` is dropped and
-/// never leaves this function.
-pub(super) fn parse_tiers(body: &str) -> Result<Vec<RustfsTier>, RustfsClientError> {
-    let tiers = match serde_json::from_str::<Value>(body)
-        .map_err(|_| RustfsClientError::ParseResponseFailed)?
-    {
-        Value::Null => return Ok(Vec::new()),
-        Value::Array(tiers) => tiers,
-        _ => return Err(RustfsClientError::ParseResponseFailed),
-    };
-    tiers
-        .iter()
-        .map(|tier| {
-            let tier_type = tier
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or(RustfsClientError::ParseResponseFailed)?;
-            let backend = tier
-                .get(tier_type)
-                .ok_or(RustfsClientError::ParseResponseFailed)?;
-            let field = |key: &str| {
-                backend
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            let name = field("name");
-            if name.is_empty() {
-                return Err(RustfsClientError::ParseResponseFailed);
-            }
-            Ok(RustfsTier {
-                config: RustfsTierConfig {
-                    tier_type: tier_type.to_string(),
-                    name,
-                    endpoint: field("endpoint"),
-                    bucket: field("bucket"),
-                    prefix: field("prefix"),
-                    region: field("region"),
-                },
-                access_key: field("accessKey"),
-            })
-        })
-        .collect()
 }
 
 pub(super) fn sha256_hex(payload: &[u8]) -> String {

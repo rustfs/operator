@@ -184,8 +184,13 @@ impl Provisioner for Driver {
         }
 
         let params = BackendParameters::from_map(&req.parameters).map_err(map_params)?;
-        let management = self.management_endpoints.get(&params.endpoint);
-        let client = client_from_params(&self.kube, &params, management)
+        let management = self
+            .management_endpoints
+            .get(&params.endpoint)
+            .ok_or_else(|| {
+                Status::failed_precondition("COSI IAM requires a trusted management endpoint")
+            })?;
+        let client = client_from_params(&self.kube, &params, Some(management))
             .await
             .map_err(map_backend)?;
 
@@ -227,8 +232,13 @@ impl Provisioner for Driver {
         } else {
             BackendParameters::from_map(&req.revoke_access_context).map_err(map_params)?
         };
-        let management = self.management_endpoints.get(&params.endpoint);
-        let client = client_from_params(&self.kube, &params, management)
+        let management = self
+            .management_endpoints
+            .get(&params.endpoint)
+            .ok_or_else(|| {
+                Status::failed_precondition("COSI IAM requires a trusted management endpoint")
+            })?;
+        let client = client_from_params(&self.kube, &params, Some(management))
             .await
             .map_err(map_backend)?;
 

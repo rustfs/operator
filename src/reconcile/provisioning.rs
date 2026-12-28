@@ -28,7 +28,7 @@ use crate::sts::rustfs_client::{
     BucketObjectLockRetentionMode as AdminObjectLockRetentionMode,
     BucketObjectLockRetentionPeriod as AdminObjectLockRetentionPeriod, BucketVersioningState,
     BucketVersioningUpdate, CreateBucketResult, RustfsAdminClient, RustfsClientError, RustfsTier,
-    RustfsTierConfig, canonicalize_bucket_lifecycle_xml,
+    RustfsTierConfig, RustfsUserInfo, canonicalize_bucket_lifecycle_xml,
 };
 use crate::types::v1alpha1::provisioning::{
     BucketAnonymousAccess, BucketEncryptionMode, BucketEncryptionSpec, BucketEncryptionState,
@@ -146,8 +146,7 @@ enum UserReconcilePlan {
 struct PreparedUserReconcile {
     user: ProvisioningUser,
     credentials: UserCredentials,
-    exists: bool,
-    direct_policies_match: bool,
+    existing_user: Option<RustfsUserInfo>,
     ownership: ProvisioningUserOwnershipStatus,
     checkpoint: Option<ProvisioningUserStatus>,
 }
@@ -1490,11 +1489,7 @@ async fn prepare_user_reconcile(
     UserReconcilePlan::Prepared(Box::new(PreparedUserReconcile {
         user: user.clone(),
         credentials: credentials.clone(),
-        exists,
-        direct_policies_match: existing_user.is_some_and(|info| {
-            info.policy_names.iter().collect::<BTreeSet<_>>()
-                == user.policies.iter().collect::<BTreeSet<_>>()
-        }),
+        existing_user,
         ownership,
         checkpoint: checkpoint_update,
     }))
@@ -1508,29 +1503,38 @@ async fn execute_prepared_user(
     let PreparedUserReconcile {
         user,
         credentials,
-        exists,
-        direct_policies_match,
+        existing_user,
         mut ownership,
         ..
     } = prepared;
     let previous = run.previous_user(&user.name).cloned();
 
-    let credentials_applied =
-        match sync_user_credentials(client, previous.as_ref(), &credentials, exists).await {
-            Ok(applied) => applied,
-            Err(error) => {
-                let item = run.item_from_admin_error(
-                    previous.as_ref(),
-                    &user.name,
-                    Reason::UserSecretInvalid,
-                    error,
-                    "failed to update RustFS user credentials",
-                );
-                let mut item = annotate_user_item(item, &user, previous.as_ref(), None);
-                item.ownership = Some(ownership);
-                return item;
-            }
-        };
+    let direct_policies_match = existing_user.as_ref().is_some_and(|info| {
+        info.policy_names.iter().collect::<BTreeSet<_>>()
+            == user.policies.iter().collect::<BTreeSet<_>>()
+    });
+    let credentials_applied = match sync_user_credentials(
+        client,
+        previous.as_ref(),
+        &credentials,
+        existing_user.as_ref(),
+    )
+    .await
+    {
+        Ok(applied) => applied,
+        Err(error) => {
+            let item = run.item_from_admin_error(
+                previous.as_ref(),
+                &user.name,
+                Reason::UserSecretInvalid,
+                error,
+                "failed to update RustFS user credentials",
+            );
+            let mut item = annotate_user_item(item, &user, previous.as_ref(), None);
+            item.ownership = Some(ownership);
+            return item;
+        }
+    };
 
     ownership.state = ProvisioningUserOwnershipState::Managed;
 
@@ -1551,7 +1555,7 @@ async fn execute_prepared_user(
         return item;
     }
 
-    let message = if !exists {
+    let message = if existing_user.is_none() {
         "RustFS user was created and direct policy mapping was applied"
     } else if credentials_applied {
         "RustFS user credentials were updated and direct policy mapping was applied"
@@ -1923,15 +1927,24 @@ async fn sync_user_credentials(
     client: &RustfsAdminClient,
     previous: Option<&ProvisioningUserStatus>,
     credentials: &UserCredentials,
-    exists: bool,
+    existing: Option<&RustfsUserInfo>,
 ) -> Result<bool, RustfsClientError> {
-    if !user_credentials_need_apply(previous, credentials, exists) {
+    if !user_credentials_need_apply(previous, credentials, existing.is_some()) {
         return Ok(false);
     }
 
-    client
-        .add_user(&credentials.access_key, &credentials.secret_key)
-        .await?;
+    match existing {
+        Some(user) => {
+            client
+                .reset_user_secret(&credentials.access_key, &credentials.secret_key, user)
+                .await?
+        }
+        None => {
+            client
+                .add_user(&credentials.access_key, &credentials.secret_key)
+                .await?
+        }
+    }
     Ok(true)
 }
 
@@ -2177,6 +2190,7 @@ async fn reconcile_tier(
             message,
         )
     };
+    let mut written_etag = None;
     let (item, applied) = match live {
         None => match client
             .add_tier(
@@ -2187,7 +2201,7 @@ async fn reconcile_tier(
             )
             .await
         {
-            Ok(()) => (ready(run, "RustFS tier was registered"), true),
+            Ok(tag) => {written_etag = Some(tag); (ready(run, "RustFS tier was registered"), true)},
             Err(error) if error.is_conflict() => (
                 run.item(
                     previous.as_ref(),
@@ -2228,17 +2242,20 @@ async fn reconcile_tier(
                     ),
                     false,
                 )
-            } else if tier_credentials_need_apply(previous.as_ref(), &credentials, &live.access_key)
+            } else if live.credential_etag.as_deref().is_none_or(str::is_empty) {
+                (run.item(previous.as_ref(),&tier.name,ProvisioningItemState::Failed, Reason::TierConflict, "RustFS did not provide a tier credential revision"),false)
+            } else if tier_credentials_need_apply(previous.as_ref(), &credentials, live.credential_etag.as_deref())
             {
                 match client
                     .edit_tier_credentials(
-                        &tier.name,
+                        live,
                         &credentials.access_key,
                         &credentials.secret_key,
                     )
                     .await
                 {
-                    Ok(()) => {
+                    Ok(tag) => {
+                        written_etag=Some(tag);
                         let message = if previous
                             .as_ref()
                             .and_then(|item| item.last_applied_hash.as_ref())
@@ -2267,13 +2284,17 @@ async fn reconcile_tier(
         }
     };
 
-    finalize_tier_item(
+    let mut item = finalize_tier_item(
         item,
         previous.as_ref(),
         Some(desired_hash),
         applied.then_some(&credentials),
         generation,
-    )
+    );
+    if written_etag.is_some() {
+        item.last_applied_credential_etag = written_etag;
+    }
+    item
 }
 
 fn tier_config(tier: &ProvisioningTier) -> RustfsTierConfig {
@@ -2316,15 +2337,14 @@ fn tier_config_differences(
     .collect()
 }
 
-/// Credentials cannot be read back from RustFS, so the Secret version applied last is the
-/// ownership record; the listed access key still reveals out-of-band changes.
+/// The write ETag covers the entire tier configuration. Only the per-tier
+/// credential revision can identify drift without rotating unrelated tiers.
 fn tier_credentials_need_apply(
     previous: Option<&ProvisioningItemStatus>,
     credentials: &TierCredentials,
-    live_access_key: &str,
+    live_etag: Option<&str>,
 ) -> bool {
-    let live_access_key_listed = !live_access_key.is_empty() && live_access_key != "REDACTED";
-    if live_access_key_listed && live_access_key != credentials.access_key {
+    if previous.and_then(|item| item.last_applied_credential_etag.as_deref()) != live_etag {
         return true;
     }
     let (Some(previous), Some(resource_version)) =
@@ -2367,6 +2387,7 @@ fn finalize_tier_item(
 }
 
 fn copy_tier_ownership(item: &mut ProvisioningItemStatus, previous: &ProvisioningItemStatus) {
+    item.last_applied_credential_etag = previous.last_applied_credential_etag.clone();
     item.desired_hash = previous.desired_hash.clone();
     item.last_applied_hash = previous.last_applied_hash.clone();
     item.last_applied_generation = previous.last_applied_generation;
@@ -4641,7 +4662,7 @@ mod tests {
         extract::State,
         http::{Request, StatusCode},
         response::{IntoResponse, Response},
-        routing::{any, get, head, put},
+        routing::{any, get, head, post, put},
     };
     use http_body_util::BodyExt;
     use k8s_openapi::ByteString;
@@ -4993,7 +5014,7 @@ mod tests {
 
     async fn lifecycle_tier_handler(State(capture): State<LifecycleCapture>) -> Response {
         capture.tier_count.fetch_add(1, Ordering::SeqCst);
-        (StatusCode::OK, capture.tiers.lock().await.clone()).into_response()
+        axum::Json(serde_json::json!({"tiers":serde_json::from_str::<Vec<Value>>(&capture.tiers.lock().await).unwrap_or_default()})).into_response()
     }
 
     async fn lifecycle_test_client(
@@ -5001,7 +5022,7 @@ mod tests {
     ) -> (RustfsAdminClient, tokio::task::JoinHandle<()>) {
         let router = Router::new()
             .route("/app-data", any(lifecycle_bucket_handler))
-            .route("/rustfs/admin/v3/tier", get(lifecycle_tier_handler))
+            .route("/rustfs/admin/v5/tiers", get(lifecycle_tier_handler))
             .with_state(capture);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -5319,6 +5340,17 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    fn user_response(policies: &str) -> axum::Json<Value> {
+        let refs = policies
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("policies/{id}"))
+            .collect::<Vec<_>>();
+        axum::Json(
+            serde_json::json!({"name":"users/appuser01","accessKey":"appuser01","status":"ENABLED","etag":"user-revision","accessEtag":"access-revision","policies":refs,"groupNames":["groups/readers"],"policyStatus":{"state":"AVAILABLE"}}),
+        )
     }
 
     fn user_credentials(resource_version: &str) -> UserCredentials {
@@ -5651,12 +5683,12 @@ mod tests {
         let policy_requests = write_requests.clone();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/user-info",
-                get(|| async { StatusCode::OK }),
+                "/rustfs/admin/v5/users/appuser01",
+                get(|| async { user_response("") }),
             )
             .route(
-                "/rustfs/admin/v3/add-user",
-                put(move || {
+                "/rustfs/admin/v5/users",
+                post(move || {
                     let add_requests = add_requests.clone();
                     async move {
                         add_requests.fetch_add(1, Ordering::SeqCst);
@@ -5665,12 +5697,12 @@ mod tests {
                 }),
             )
             .route(
-                "/rustfs/admin/v3/set-policy",
-                put(move || {
+                "/rustfs/admin/v5/users/appuser01:setAccess",
+                post(move || {
                     let policy_requests = policy_requests.clone();
                     async move {
                         policy_requests.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::OK
+                        user_response("readwrite")
                     }
                 }),
             );
@@ -5788,35 +5820,38 @@ mod tests {
         let policy_sequence = sequence.clone();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/user-info",
+                "/rustfs/admin/v5/users/appuser01",
                 get(move || {
                     let get_sequence = get_sequence.clone();
                     async move {
+                        if get_sequence.load(Ordering::SeqCst) == 4 {
+                            return user_response("").into_response();
+                        }
                         assert_eq!(get_sequence.load(Ordering::SeqCst), 0);
                         get_sequence.store(1, Ordering::SeqCst);
-                        StatusCode::NOT_FOUND
+                        StatusCode::NOT_FOUND.into_response()
                     }
                 }),
             )
             .route(
-                "/rustfs/admin/v3/add-user",
-                put(move || {
+                "/rustfs/admin/v5/users",
+                post(move || {
                     let add_sequence = add_sequence.clone();
                     async move {
                         assert_eq!(add_sequence.load(Ordering::SeqCst), 3);
                         add_sequence.store(4, Ordering::SeqCst);
-                        StatusCode::OK
+                        user_response("")
                     }
                 }),
             )
             .route(
-                "/rustfs/admin/v3/set-policy",
-                put(move || {
+                "/rustfs/admin/v5/users/appuser01:setAccess",
+                post(move || {
                     let policy_sequence = policy_sequence.clone();
                     async move {
                         assert_eq!(policy_sequence.load(Ordering::SeqCst), 4);
                         policy_sequence.store(5, Ordering::SeqCst);
-                        StatusCode::OK
+                        user_response("readwrite")
                     }
                 }),
             );
@@ -5933,12 +5968,12 @@ mod tests {
         let policy_requests = write_requests.clone();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/user-info",
+                "/rustfs/admin/v5/users/appuser01",
                 get(|| async { StatusCode::NOT_FOUND }),
             )
             .route(
-                "/rustfs/admin/v3/add-user",
-                put(move || {
+                "/rustfs/admin/v5/users",
+                post(move || {
                     let add_requests = add_requests.clone();
                     async move {
                         add_requests.fetch_add(1, Ordering::SeqCst);
@@ -5947,12 +5982,12 @@ mod tests {
                 }),
             )
             .route(
-                "/rustfs/admin/v3/set-policy",
-                put(move || {
+                "/rustfs/admin/v5/users/appuser01:setAccess",
+                post(move || {
                     let policy_requests = policy_requests.clone();
                     async move {
                         policy_requests.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::OK
+                        user_response("readwrite")
                     }
                 }),
             );
@@ -6060,7 +6095,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_policy_retry_reads_direct_bindings_before_writing() -> std::io::Result<()> {
-        use axum::{body::Bytes, extract::Query};
+        use axum::body::Bytes;
 
         #[derive(Default)]
         struct Binding {
@@ -6072,27 +6107,32 @@ mod tests {
         let binding = Shared::default();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/user-info",
+                "/rustfs/admin/v5/users/appuser01",
                 get(|State(binding): State<Shared>| async move {
-                    axum::Json(serde_json::json!({
-                        "memberOf": ["readers"],
-                        "policyName": binding.lock().await.direct,
-                    }))
+                    user_response(&binding.lock().await.direct)
                 }),
             )
             .route(
-                "/rustfs/admin/v3/add-user",
-                put(|State(binding): State<Shared>| async move {
-                    binding.lock().await.add_calls += 1;
-                }),
-            )
-            .route(
-                "/rustfs/admin/v3/set-policy",
-                put(
+                "/rustfs/admin/v5/users/appuser01:action",
+                post(
                     |State(binding): State<Shared>,
-                     Query(query): Query<BTreeMap<String, String>>| async move {
+                     axum::extract::Path(action): axum::extract::Path<String>,
+                     axum::Json(query): axum::Json<Value>| async move {
+                        if action == ":resetSecret" {
+                            binding.lock().await.add_calls += 1;
+                            return Body::from(
+                                serde_json::json!({"sessionsRevoked":true}).to_string(),
+                            );
+                        }
+                        assert_eq!(action, ":setAccess");
                         let mut binding = binding.lock().await;
-                        binding.direct = query["policyName"].clone();
+                        assert_eq!(query["etag"], "access-revision");
+                        assert!(query["requestId"].is_string());
+                        assert_eq!(
+                            query["policies"],
+                            serde_json::json!(["policies/read", "policies/write"])
+                        );
+                        binding.direct = "read,write".into();
                         binding.set_calls += 1;
                         if binding.set_calls == 1 {
                             // The server committed the mapping but lost the acknowledgement.
@@ -6100,7 +6140,7 @@ mod tests {
                                 Err::<Bytes, _>(std::io::Error::other("lost policy response"));
                             return Body::from_stream(futures::stream::iter([lost]));
                         }
-                        Body::empty()
+                        Body::from(user_response(&binding.direct).0.to_string())
                     },
                 ),
             )
@@ -6131,7 +6171,7 @@ mod tests {
                 3,
             ),
             (Some("read,other"), "5", ProvisioningItemState::Ready, 0, 4),
-            (None, "6", ProvisioningItemState::Ready, 1, 5),
+            (None, "6", ProvisioningItemState::Ready, 1, 4),
         ] {
             if let Some(direct) = drift {
                 binding.lock().await.direct = direct.to_string();
@@ -6197,28 +6237,28 @@ mod tests {
         let policy_count = policy_requests.clone();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/user-info",
-                get(|| async { StatusCode::OK }),
+                "/rustfs/admin/v5/users/appuser01",
+                get(|| async { user_response("") }),
             )
             .route(
-                "/rustfs/admin/v3/add-user",
-                put(move || {
-                    let add_count = add_count.clone();
-                    async move {
-                        add_count.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::OK
-                    }
-                }),
-            )
-            .route(
-                "/rustfs/admin/v3/set-policy",
-                put(move || {
-                    let policy_count = policy_count.clone();
-                    async move {
-                        policy_count.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::OK
-                    }
-                }),
+                "/rustfs/admin/v5/users/appuser01:action",
+                post(
+                    move |axum::extract::Path(action): axum::extract::Path<String>| {
+                        let add_count = add_count.clone();
+                        let policy_count = policy_count.clone();
+
+                        async move {
+                            if action == ":resetSecret" {
+                                add_count.fetch_add(1, Ordering::SeqCst);
+                                return axum::Json(serde_json::json!({"sessionsRevoked":true}));
+                            }
+                            assert_eq!(action, ":setAccess");
+
+                            policy_count.fetch_add(1, Ordering::SeqCst);
+                            user_response("readwrite")
+                        }
+                    },
+                ),
             );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -6323,41 +6363,43 @@ mod tests {
         let policy_sequence = sequence.clone();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/user-info",
+                "/rustfs/admin/v5/users/appuser01",
                 get(move || {
                     let get_sequence = get_sequence.clone();
                     async move {
+                        if get_sequence.load(Ordering::SeqCst) == 4 {
+                            return user_response("");
+                        }
                         assert_eq!(get_sequence.load(Ordering::SeqCst), 0);
                         get_sequence.store(1, Ordering::SeqCst);
-                        StatusCode::OK
+                        user_response("")
                     }
                 }),
             )
             .route(
-                "/rustfs/admin/v3/add-user",
-                put(move || {
-                    let add_count = add_count.clone();
-                    let add_sequence = add_sequence.clone();
-                    async move {
-                        assert_eq!(add_sequence.load(Ordering::SeqCst), 3);
-                        add_sequence.store(4, Ordering::SeqCst);
-                        add_count.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::OK
-                    }
-                }),
-            )
-            .route(
-                "/rustfs/admin/v3/set-policy",
-                put(move || {
-                    let policy_count = policy_count.clone();
-                    let policy_sequence = policy_sequence.clone();
-                    async move {
-                        assert_eq!(policy_sequence.load(Ordering::SeqCst), 4);
-                        policy_sequence.store(5, Ordering::SeqCst);
-                        policy_count.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::OK
-                    }
-                }),
+                "/rustfs/admin/v5/users/appuser01:action",
+                post(
+                    move |axum::extract::Path(action): axum::extract::Path<String>| {
+                        let add_count = add_count.clone();
+                        let policy_count = policy_count.clone();
+                        let add_sequence = add_sequence.clone();
+                        let policy_sequence = policy_sequence.clone();
+                        async move {
+                            if action == ":resetSecret" {
+                                assert_eq!(add_sequence.load(Ordering::SeqCst), 3);
+                                add_sequence.store(4, Ordering::SeqCst);
+                                add_count.fetch_add(1, Ordering::SeqCst);
+                                return axum::Json(serde_json::json!({"sessionsRevoked":true}));
+                            }
+                            assert_eq!(action, ":setAccess");
+
+                            assert_eq!(policy_sequence.load(Ordering::SeqCst), 4);
+                            policy_sequence.store(5, Ordering::SeqCst);
+                            policy_count.fetch_add(1, Ordering::SeqCst);
+                            user_response("readwrite")
+                        }
+                    },
+                ),
             );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -6432,7 +6474,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_policy_sends_raw_document_to_rustfs() {
+    async fn apply_policy_preserves_document_semantics() {
         let raw = r#"{
             "Version": "2012-10-17",
             "Statement": [
@@ -6451,8 +6493,8 @@ mod tests {
         let live_document = raw.to_string();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/add-canned-policy",
-                put(
+                "/rustfs/admin/v5/policies",
+                post(
                     move |State(c): State<PolicyApplyCapture>, req: Request<Body>| async move {
                         let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
                             .await
@@ -6460,15 +6502,18 @@ mod tests {
                         *c.body.lock().await =
                             String::from_utf8(body_bytes.to_vec()).expect("body should be UTF-8");
 
-                        StatusCode::OK
+                        axum::Json(serde_json::json!({"name":"policies/tenant-policy"}))
                     },
                 ),
             )
             .route(
-                "/rustfs/admin/v3/info-canned-policy",
-                get(move || {
+                "/rustfs/admin/v5/policies/tenant-policy",
+                get(move |State(c):State<PolicyApplyCapture>| {
                     let live_document = live_document.clone();
-                    async move { live_document }
+                    async move {
+                        if c.body.lock().await.is_empty(){return StatusCode::NOT_FOUND.into_response();}
+                        axum::Json(serde_json::json!({"name":"policies/tenant-policy","document":serde_json::from_str::<Value>(&live_document).unwrap()})).into_response()
+                    }
                 }),
             )
             .with_state(route_capture);
@@ -6489,7 +6534,10 @@ mod tests {
             .await
             .expect("policy should apply");
 
-        assert_eq!(&*capture.body.lock().await, raw);
+        assert_eq!(
+            serde_json::from_str::<Value>(&capture.body.lock().await).unwrap()["document"],
+            serde_json::from_str::<Value>(raw).unwrap()
+        );
         assert_eq!(
             applied_hash,
             hash_document(
@@ -6504,8 +6552,8 @@ mod tests {
     #[tokio::test]
     async fn apply_policy_includes_upstream_policy_parse_error() {
         let router = Router::new().route(
-            "/rustfs/admin/v3/add-canned-policy",
-            put(|| async {
+            "/rustfs/admin/v5/policies",
+            post(|| async {
                 (
                     StatusCode::BAD_REQUEST,
                     r#"<Error><Code>InvalidRequest</Code><Message>invalid resource: unknown &quot;*&quot;</Message></Error>"#,
@@ -6538,13 +6586,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotated_user_secret_is_upserted_for_existing_user() {
+    async fn rotated_user_secret_uses_observed_revision() {
         let capture = UserCredentialCapture::default();
         let route_capture = capture.clone();
         let router = Router::new()
             .route(
-                "/rustfs/admin/v3/add-user",
-                put(
+                "/rustfs/admin/v5/users/appuser01:resetSecret",
+                post(
                     move |State(c): State<UserCredentialCapture>, req: Request<Body>| async move {
                         let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
                             .await
@@ -6552,7 +6600,7 @@ mod tests {
                         *c.body.lock().await =
                             String::from_utf8(body_bytes.to_vec()).expect("body should be UTF-8");
 
-                        StatusCode::OK
+                        axum::Json(serde_json::json!({"sessionsRevoked":true}))
                     },
                 ),
             )
@@ -6584,15 +6632,23 @@ mod tests {
             resource_version: Some("2".to_string()),
         };
 
-        let applied = sync_user_credentials(&client, Some(&previous), &credentials, true)
-            .await
-            .expect("rotated secret should be applied");
+        let applied = sync_user_credentials(
+            &client,
+            Some(&previous),
+            &credentials,
+            Some(&RustfsUserInfo {
+                etag: Some("current".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("rotated secret should be applied");
 
         assert!(applied);
         assert_eq!(
             serde_json::from_str::<Value>(&capture.body.lock().await)
                 .expect("request body should be JSON"),
-            serde_json::json!({"secretKey": "rotated-secret", "status": "enabled"})
+            serde_json::json!({"newSecretKey": "rotated-secret", "etag":"current"})
         );
         server.abort();
     }
@@ -8738,7 +8794,7 @@ mod tests {
     #[tokio::test]
     async fn transition_bucket_lifecycle_is_applied_when_live_configuration_is_missing() {
         let capture = LifecycleCapture::default();
-        *capture.tiers.lock().await = r#"[{"type":"s3","s3":{"name":"COLD"}}]"#.to_string();
+        *capture.tiers.lock().await = r#"[{"provider":"s3","name":"COLD"}]"#.to_string();
         let (client, server) = lifecycle_test_client(capture.clone()).await;
         let ctx = empty_kube_context();
         let user = provisioning_user("app-user", "app-user-secret", "readwrite");
@@ -8761,7 +8817,7 @@ mod tests {
     #[tokio::test]
     async fn transition_bucket_lifecycle_waits_for_an_unregistered_tier() {
         let capture = LifecycleCapture::default();
-        *capture.tiers.lock().await = r#"[{"type":"s3","s3":{"name":"WARM"}}]"#.to_string();
+        *capture.tiers.lock().await = r#"[{"provider":"s3","name":"WARM"}]"#.to_string();
         let (client, server) = lifecycle_test_client(capture.clone()).await;
         let ctx = empty_kube_context();
         let user = provisioning_user("app-user", "app-user-secret", "readwrite");
@@ -9034,7 +9090,7 @@ mod tests {
     #[tokio::test]
     async fn list_canned_policies_503_is_transient() {
         let router = Router::new().route(
-            "/rustfs/admin/v3/list-canned-policies",
+            "/rustfs/admin/v5/policies",
             get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
         );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -9149,9 +9205,9 @@ mod tests {
                         .expect("configured test status is valid")
                         .into_response();
                 }
-                (StatusCode::OK, capture.tiers.lock().await.clone()).into_response()
+                axum::Json(serde_json::json!({"tiers":serde_json::from_str::<Vec<Value>>(&capture.tiers.lock().await).unwrap_or_default()})).into_response()
             }
-            axum::http::Method::PUT => {
+            axum::http::Method::POST => {
                 let added = json();
                 capture.adds.lock().await.push((query, added.clone()));
                 let status = capture.add_status.load(Ordering::SeqCst);
@@ -9160,21 +9216,27 @@ mod tests {
                         .expect("configured test status is valid")
                         .into_response();
                 }
-                let tier_type = added["type"].as_str().expect("tier type").to_string();
-                let mut backend = added[&tier_type].clone();
-                backend["secretKey"] = Value::from("REDACTED");
-                let mut tiers: Vec<Value> =
-                    serde_json::from_str(&capture.tiers.lock().await).unwrap_or_default();
-                tiers.push(serde_json::json!({"type": tier_type, tier_type.clone(): backend}));
-                *capture.tiers.lock().await = Value::from(tiers).to_string();
-                StatusCode::OK.into_response()
+                let mut source = added["source"].clone();
+                source["name"] = Value::from("COLD");
+                source["etag"] = Value::from("revision");
+                source["credentialEtag"] = Value::from("credential-1");
+                let mut tiers = capture.tiers.lock().await;
+                let mut entries = serde_json::from_str::<Vec<Value>>(&tiers).unwrap_or_default();
+                entries.push(source);
+                *tiers = Value::Array(entries).to_string();
+                tier_write_response()
             }
-            axum::http::Method::POST => {
+            axum::http::Method::PATCH => {
+                assert!(query.contains("updateMask=credentials"));
                 capture.edits.lock().await.push((path, json()));
-                StatusCode::OK.into_response()
+                tier_write_response()
             }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         }
+    }
+
+    fn tier_write_response() -> Response {
+        axum::Json(serde_json::json!({"name":"tiers/COLD","credentialsConfigured":true,"state":"ACTIVE","etag":"revision","credentialEtag":"credential-1"})).into_response()
     }
 
     async fn tier_test_client(
@@ -9182,8 +9244,8 @@ mod tests {
         lifecycle: Option<LifecycleCapture>,
     ) -> (RustfsAdminClient, tokio::task::JoinHandle<()>) {
         let mut router = Router::new()
-            .route("/rustfs/admin/v3/tier", any(tier_admin_handler))
-            .route("/rustfs/admin/v3/tier/:name", any(tier_admin_handler))
+            .route("/rustfs/admin/v5/tiers", any(tier_admin_handler))
+            .route("/rustfs/admin/v5/tiers/:name", any(tier_admin_handler))
             .with_state(capture);
         if let Some(lifecycle) = lifecycle {
             router = router.merge(
@@ -9220,20 +9282,7 @@ mod tests {
     }
 
     fn live_cold_tier(prefix: &str, access_key: &str) -> String {
-        serde_json::json!([{
-            "type": "s3",
-            "s3": {
-                "name": "COLD",
-                "endpoint": "https://gateway.example.com",
-                "accessKey": access_key,
-                "secretKey": "REDACTED",
-                "bucket": "cold",
-                "prefix": prefix,
-                "region": "",
-                "storageClass": ""
-            }
-        }])
-        .to_string()
+        serde_json::json!([{"name":"COLD","provider":"s3","endpoint":"https://gateway.example.com","bucket":"cold","prefix":prefix,"region":"","etag":"revision","credentialEtag":if access_key=="tier-access"{"credential-1"}else{"credential-2"}}]).to_string()
     }
 
     fn tier_credentials(resource_version: &str) -> TierCredentials {
@@ -9258,6 +9307,7 @@ mod tests {
         item.observed_secret_resource_version = Some(resource_version.to_string());
         item.observed_secret_name = Some("cold-tier".to_string());
         item.last_applied_access_key_hash = Some(access_key_hash("tier-access"));
+        item.last_applied_credential_etag = Some("credential-1".into());
         item
     }
 
@@ -9348,22 +9398,14 @@ mod tests {
         assert_eq!(item.state, ProvisioningItemState::Ready.as_str());
         let adds = capture.adds.lock().await.clone();
         assert_eq!(adds.len(), 1);
-        assert_eq!(adds[0].0, "force=false");
+        assert!(adds[0].0.contains("tierId=COLD") && adds[0].0.contains("requestId="));
         assert_eq!(
             adds[0].1,
-            serde_json::json!({
-                "type": "s3",
-                "name": "COLD",
-                "s3": {
-                    "name": "COLD",
-                    "endpoint": "https://gateway.example.com",
-                    "accessKey": "tier-access",
-                    "secretKey": "tier-secret",
-                    "bucket": "cold",
-                    "prefix": "tenant-a/",
-                    "region": ""
-                }
-            })
+            serde_json::json!({"force":false,"source":{"provider":"s3","endpoint":"https://gateway.example.com","bucket":"cold","prefix":"tenant-a/","region":""},"credentials":{"accessKey":"tier-access","secretKey":"tier-secret"}})
+        );
+        assert_eq!(
+            item.last_applied_credential_etag.as_deref(),
+            Some("credential-1")
         );
         assert!(capture.edits.lock().await.is_empty());
         assert_eq!(item.observed_secret_resource_version.as_deref(), Some("5"));
@@ -9421,8 +9463,8 @@ mod tests {
         assert_eq!(
             capture.edits.lock().await.clone(),
             vec![(
-                "/rustfs/admin/v3/tier/COLD".to_string(),
-                serde_json::json!({"access": "tier-access", "secret": "tier-secret"})
+                "/rustfs/admin/v5/tiers/COLD".to_string(),
+                serde_json::json!({"name":"tiers/COLD","etag":"revision","credentials":{"accessKey": "tier-access", "secretKey": "tier-secret"}})
             )]
         );
         assert_eq!(item.observed_secret_resource_version.as_deref(), Some("6"));
@@ -9541,7 +9583,7 @@ mod tests {
             reconcile_tier(&mut run, &client, &forced, None, Ok(tier_credentials("5"))).await;
 
         assert_eq!(item.state, ProvisioningItemState::Ready.as_str());
-        assert_eq!(capture.adds.lock().await[1].0, "force=true");
+        assert_eq!(capture.adds.lock().await[1].1["force"], true);
         server.abort();
     }
 
@@ -9590,24 +9632,22 @@ mod tests {
     }
 
     #[test]
-    fn redacted_live_access_key_falls_back_to_the_secret_version() {
+    fn tier_drift_checks_use_per_tier_revision_and_secret_version() {
         let previous = owned_tier_status("5");
-        for live_access_key in ["", "REDACTED"] {
-            assert!(!tier_credentials_need_apply(
-                Some(&previous),
-                &tier_credentials("5"),
-                live_access_key
-            ));
-            assert!(tier_credentials_need_apply(
-                Some(&previous),
-                &tier_credentials("6"),
-                live_access_key
-            ));
-        }
+        assert!(!tier_credentials_need_apply(
+            Some(&previous),
+            &tier_credentials("5"),
+            Some("credential-1")
+        ));
+        assert!(tier_credentials_need_apply(
+            Some(&previous),
+            &tier_credentials("6"),
+            Some("credential-1")
+        ));
         assert!(tier_credentials_need_apply(
             Some(&previous),
             &tier_credentials("5"),
-            "someone-else"
+            Some("credential-2")
         ));
     }
 
@@ -9713,7 +9753,7 @@ mod tests {
             Some("7")
         );
         assert_eq!(
-            capture.adds.lock().await[0].1["s3"]["secretKey"],
+            capture.adds.lock().await[0].1["credentials"]["secretKey"],
             "tier-secret"
         );
         assert_eq!(bucket.state, ProvisioningItemState::Ready.as_str());
@@ -9785,7 +9825,7 @@ mod tests {
     #[tokio::test]
     async fn undeclared_tier_still_only_needs_to_be_registered() {
         let capture = TierCapture::default();
-        *capture.tiers.lock().await = r#"[{"type":"s3","s3":{"name":"WARM"}}]"#.to_string();
+        *capture.tiers.lock().await = r#"[{"provider":"s3","name":"WARM"}]"#.to_string();
         let lifecycle = LifecycleCapture {
             tiers: capture.tiers.clone(),
             ..Default::default()
@@ -9799,7 +9839,12 @@ mod tests {
         let bucket =
             reconcile_bucket(&mut run, &client, &transition_lifecycle_bucket(1, "WARM")).await;
 
-        assert_eq!(bucket.state, ProvisioningItemState::Ready.as_str());
+        assert_eq!(
+            bucket.state,
+            ProvisioningItemState::Ready.as_str(),
+            "{:?}",
+            bucket.message
+        );
         assert_eq!(lifecycle.put_count.load(Ordering::SeqCst), 1);
         server.abort();
     }
@@ -9835,20 +9880,15 @@ mod tests {
         let tier: Value = serde_json::from_str::<Vec<Value>>(body).expect("tier list")[0].clone();
         RustfsTier {
             config: RustfsTierConfig {
-                tier_type: tier["type"].as_str().expect("type").to_string(),
-                name: tier["s3"]["name"].as_str().expect("name").to_string(),
-                endpoint: tier["s3"]["endpoint"]
-                    .as_str()
-                    .expect("endpoint")
-                    .to_string(),
-                bucket: tier["s3"]["bucket"].as_str().expect("bucket").to_string(),
-                prefix: tier["s3"]["prefix"].as_str().expect("prefix").to_string(),
-                region: tier["s3"]["region"].as_str().expect("region").to_string(),
+                tier_type: tier["provider"].as_str().expect("type").to_string(),
+                name: tier["name"].as_str().expect("name").to_string(),
+                endpoint: tier["endpoint"].as_str().expect("endpoint").to_string(),
+                bucket: tier["bucket"].as_str().expect("bucket").to_string(),
+                prefix: tier["prefix"].as_str().expect("prefix").to_string(),
+                region: tier["region"].as_str().expect("region").to_string(),
             },
-            access_key: tier["s3"]["accessKey"]
-                .as_str()
-                .expect("accessKey")
-                .to_string(),
+            etag: Some("revision".into()),
+            credential_etag: tier["credentialEtag"].as_str().map(str::to_owned),
         }
     }
 }

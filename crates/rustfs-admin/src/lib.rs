@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use reqwest::{Certificate, Client as HttpClient, Identity, Response, StatusCode};
 
@@ -48,19 +48,7 @@ const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 const ASSUME_ROLE_PATH: &str = "/";
 const STS_SIGNING_SERVICE: &str = "sts";
 const JSON_CONTENT_TYPE: &str = "application/json";
-const ADD_USER_PATH: &str = "/rustfs/admin/v3/add-user";
-const REMOVE_USER_PATH: &str = "/rustfs/admin/v3/remove-user";
-const USER_INFO_PATH: &str = "/rustfs/admin/v3/user-info";
-const SET_POLICY_PATH: &str = "/rustfs/admin/v3/set-policy";
-const LIST_CANNED_POLICIES_PATH: &str = "/rustfs/admin/v3/list-canned-policies";
-const ADD_CANNED_POLICY_PATH: &str = "/rustfs/admin/v3/add-canned-policy";
-const INFO_CANNED_POLICY_PATH: &str = "/rustfs/admin/v3/info-canned-policy";
-const SERVER_INFO_PATH: &str = "/rustfs/admin/v3/info";
-const TIER_PATH: &str = "/rustfs/admin/v3/tier";
-const POOLS_LIST_PATH: &str = "/rustfs/admin/v3/pools/list";
-const POOLS_STATUS_PATH: &str = "/rustfs/admin/v3/pools/status";
-const POOLS_DECOMMISSION_PATH: &str = "/rustfs/admin/v3/pools/decommission";
-const POOLS_CANCEL_PATH: &str = "/rustfs/admin/v3/pools/cancel";
+const ADMIN: &str = "/rustfs/admin/v5";
 const ADMIN_SIGNING_SERVICE: &str = "s3";
 const ADMIN_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ADMIN_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,35 +62,17 @@ pub struct RustfsCredentials {
     pub secret_key: String,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RustfsPoolListItem {
     pub id: usize,
-    #[serde(rename = "cmdline")]
-    pub cmd_line: String,
-    #[serde(rename = "lastUpdate")]
-    pub last_update: String,
-    #[serde(rename = "totalSize")]
-    pub total_size: Option<u64>,
-    #[serde(rename = "currentSize")]
-    pub current_size: Option<u64>,
-    #[serde(rename = "usedSize")]
-    pub used_size: Option<u64>,
-    pub used: Option<f64>,
+    pub name: String,
+    pub endpoint_set_hash: String,
+    pub snapshot_etag: String,
     pub status: String,
-    #[serde(rename = "decommissionInfo")]
     pub decommission: Option<RustfsPoolDecommissionInfo>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
-pub struct RustfsPoolStatus {
-    pub id: usize,
-    #[serde(rename = "cmdline")]
-    pub cmd_line: String,
-    #[serde(rename = "lastUpdate")]
-    pub last_update: String,
-    #[serde(rename = "decommissionInfo")]
-    pub decommission: Option<RustfsPoolDecommissionInfo>,
-}
+pub type RustfsPoolStatus = RustfsPoolListItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateBucketResult {
@@ -115,10 +85,12 @@ pub enum CreateBucketResult {
     AlreadyExists,
 }
 
-/// Subset of `/rustfs/admin/v3/user-info` used by COSI grant ownership checks.
+/// Direct user bindings and conditional revisions used by COSI grant ownership checks.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RustfsUserInfo {
     pub policy_names: Vec<String>,
+    pub etag: Option<String>,
+    pub access_etag: Option<String>,
 }
 
 /// Non-secret settings of an S3-style remote tier (`s3`, `rustfs` and `minio` backends).
@@ -132,15 +104,18 @@ pub struct RustfsTierConfig {
     pub region: String,
 }
 
-/// Remote tier listed by `GET /rustfs/admin/v3/tier`. The secret key is never kept.
+/// Non-secret remote tier and the revision needed for a credential change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustfsTier {
     pub config: RustfsTierConfig,
-    pub access_key: String,
+    pub etag: Option<String>,
+    pub credential_etag: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, PartialEq)]
 pub struct RustfsPoolDecommissionInfo {
+    pub name: String,
+    pub etag: String,
     #[serde(rename = "startTime")]
     pub start_time: Option<String>,
     #[serde(rename = "startSize")]
@@ -169,7 +144,9 @@ pub struct RustfsServerInfo {
     #[serde(default)]
     pub backend: Option<RustfsErasureBackend>,
     #[serde(default)]
-    pub pools: Option<BTreeMap<String, BTreeMap<String, RustfsErasureSetInfo>>>,
+    pub storage: RustfsErasureSetInfo,
+    #[serde(default)]
+    pub partial: bool,
     #[serde(default)]
     pub servers: Vec<RustfsServerProperties>,
 }
@@ -182,7 +159,7 @@ pub struct RustfsServerProperties {
     pub drives: Vec<RustfsDriveInfo>,
 }
 
-/// Erasure placement of one drive as reported by `/rustfs/admin/v3/info`.
+/// Erasure placement of one drive in the cluster inventory.
 #[derive(Debug, Clone, Default, serde::Deserialize, PartialEq)]
 pub struct RustfsDriveInfo {
     #[serde(default)]
@@ -193,11 +170,6 @@ pub struct RustfsDriveInfo {
     pub pool_index: Option<i32>,
     #[serde(default)]
     pub set_index: Option<i32>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
-struct RustfsServerInfoResponse {
-    pub info: RustfsServerInfo,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, PartialEq)]
@@ -484,11 +456,15 @@ fn summarize_json_error(value: &serde_json::Value) -> Option<String> {
         return Some(message.to_string());
     }
 
-    let object = value.as_object()?;
+    let object = value
+        .get("error")
+        .filter(|v| v.is_object())
+        .unwrap_or(value)
+        .as_object()?;
     let message = ["message", "Message", "error", "Error"]
         .iter()
         .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))?;
-    let code = ["code", "Code"]
+    let code = ["status", "code", "Code"]
         .iter()
         .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str));
 
@@ -687,92 +663,8 @@ impl RustfsAdminClient {
 
 #[cfg(test)]
 mod tests {
-    use super::helpers::{build_canonical_query, parse_tiers};
-    use super::{RustfsTier, RustfsTierConfig};
-    use std::collections::BTreeSet;
-
-    fn parse_tier_names(body: &str) -> Result<BTreeSet<String>, RustfsClientError> {
-        Ok(parse_tiers(body)?
-            .into_iter()
-            .map(|tier| tier.config.name)
-            .collect())
-    }
+    use super::helpers::build_canonical_query;
     use super::{RustfsClientError, StatusCode};
-
-    #[test]
-    fn tier_names_are_read_from_the_backend_object_and_secrets_are_ignored() {
-        // Shape of GET /rustfs/admin/v3/tier from RustFS 1.0.2-preview.2 (credentials replaced).
-        let body = r#"[
-            {"type":"s3","s3":{"name":"COLD","endpoint":"https://s3.example.com","accessKey":"AK","secretKey":"SK","bucket":"cold","prefix":"hot/","region":"us-1","storageClass":""}},
-            {"type":"rustfs","rustfs":{"name":"ARCHIVE","endpoint":"https://archive.example.com","accessKey":"AK","secretKey":"SK","bucket":"archive"}}
-        ]"#;
-
-        let names = parse_tier_names(body).expect("tier list parses");
-        assert_eq!(
-            names.into_iter().collect::<Vec<_>>(),
-            vec!["ARCHIVE".to_string(), "COLD".to_string()]
-        );
-        assert!(parse_tier_names("[]").expect("empty list").is_empty());
-        assert!(parse_tier_names("null").expect("null list").is_empty());
-    }
-
-    #[test]
-    fn tier_settings_are_read_without_the_secret_key() {
-        let body = r#"[
-            {"type":"s3","s3":{"name":"COLD","endpoint":"https://gateway.example.com","accessKey":"AK","secretKey":"REDACTED","bucket":"cold","prefix":"rustfs/","region":"us-1","storageClass":""}},
-            {"type":"minio","minio":{"name":"ARCHIVE","endpoint":"https://minio.example.com","accessKey":"AK2","secretKey":"REDACTED","bucket":"archive"}}
-        ]"#;
-
-        let tiers = parse_tiers(body).expect("tier list parses");
-        assert_eq!(
-            tiers,
-            vec![
-                RustfsTier {
-                    config: RustfsTierConfig {
-                        tier_type: "s3".to_string(),
-                        name: "COLD".to_string(),
-                        endpoint: "https://gateway.example.com".to_string(),
-                        bucket: "cold".to_string(),
-                        prefix: "rustfs/".to_string(),
-                        region: "us-1".to_string(),
-                    },
-                    access_key: "AK".to_string(),
-                },
-                RustfsTier {
-                    config: RustfsTierConfig {
-                        tier_type: "minio".to_string(),
-                        name: "ARCHIVE".to_string(),
-                        endpoint: "https://minio.example.com".to_string(),
-                        bucket: "archive".to_string(),
-                        prefix: String::new(),
-                        region: String::new(),
-                    },
-                    access_key: "AK2".to_string(),
-                },
-            ]
-        );
-        assert!(!format!("{tiers:?}").contains("REDACTED"));
-    }
-
-    #[test]
-    fn tier_list_without_a_backend_name_is_rejected() {
-        for body in [
-            r#"{"type":"s3"}"#,
-            r#"[{"s3":{"name":"COLD"}}]"#,
-            r#"[{"type":"s3","s3":{}}]"#,
-            r#"[{"type":"s3","s3":{"name":""}}]"#,
-            r#"[{"type":"s3","minio":{"name":"COLD"}}]"#,
-            "not json",
-        ] {
-            assert!(
-                matches!(
-                    parse_tier_names(body),
-                    Err(RustfsClientError::ParseResponseFailed)
-                ),
-                "{body} must be rejected"
-            );
-        }
-    }
 
     #[test]
     fn canonical_query_uses_sigv4_uri_encoding_and_encoded_sort_order() {
