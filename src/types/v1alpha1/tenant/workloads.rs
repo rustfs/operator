@@ -43,6 +43,7 @@ const LOCAL_KMS_LOCAL_KEY_DIR_ENV: &str = "RUSTFS_KMS_LOCAL_KEY_DIR";
 const LOCAL_KMS_MASTER_KEY_ENV: &str = "RUSTFS_KMS_LOCAL_MASTER_KEY";
 const KMS_ALLOW_INSECURE_DEV_DEFAULTS_ENV: &str = "RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS";
 const RPC_SECRET_ENV: &str = "RUSTFS_RPC_SECRET";
+const ADMIN_LEGACY_ON_S3_ENV: &str = "RUSTFS_ADMIN_LEGACY_ON_S3";
 const OIDC_EXTRA_CA_ENV: &str = "RUSTFS_EXTRA_CA_CERT";
 const OIDC_EXTRA_CA_VOLUME: &str = "rustfs-oidc-extra-ca";
 const OIDC_EXTRA_CA_MOUNT_PATH: &str = "/var/run/rustfs/oidc-extra-ca";
@@ -1621,6 +1622,14 @@ impl Tenant {
             ..Default::default()
         });
 
+        // RustFS enables Admin V5 only with an explicit listener mode.
+        // Keep management traffic off the Tenant's S3 listener.
+        env_vars.push(corev1::EnvVar {
+            name: ADMIN_LEGACY_ON_S3_ENV.to_owned(),
+            value: Some("false".to_owned()),
+            ..Default::default()
+        });
+
         // Add credentials from Secret if credsSecret is specified
         if let Some(ref cfg) = self.spec.creds_secret
             && !cfg.name.is_empty()
@@ -1677,7 +1686,9 @@ impl Tenant {
             if tls_plan.enabled && is_tls_operator_managed_env_var(&user_env.name) {
                 continue;
             }
-            if is_kms_operator_managed_env_var(&user_env.name) {
+            if user_env.name == ADMIN_LEGACY_ON_S3_ENV
+                || is_kms_operator_managed_env_var(&user_env.name)
+            {
                 continue;
             }
             if self.spec.rpc_secret.is_some() && user_env.name == RPC_SECRET_ENV {
@@ -2794,6 +2805,80 @@ mod tests {
         LocalKmsMasterKeySecretRef {
             name: "local-kms-master-key".to_string(),
             key: "local-master-key".to_string(),
+        }
+    }
+
+    #[test]
+    fn tenant_management_listener_enables_v5_and_updates_existing_templates() {
+        let tenant = crate::tests::create_test_tenant(None, None);
+        let pool = &tenant.spec.pools[0];
+        let mut current = tenant.new_statefulset(pool).unwrap();
+        assert!(!tenant.statefulset_needs_update(&current, pool).unwrap());
+        let spec = current.spec.as_mut().unwrap();
+        let container = &mut spec.template.spec.as_mut().unwrap().containers[0];
+        assert_eq!(
+            env_value(container, "RUSTFS_ADMIN_LEGACY_ON_S3"),
+            Some("false")
+        );
+        assert_eq!(env_value(container, "RUSTFS_CONSOLE_ENABLE"), Some("true"));
+        for key in [
+            "RUSTFS_CONSOLE_S3_ENDPOINT",
+            "RUSTFS_CONSOLE_STS_ENDPOINT",
+            "RUSTFS_CORS_ALLOWED_ORIGINS",
+        ] {
+            assert_eq!(env_value(container, key), None);
+        }
+        container
+            .env
+            .as_mut()
+            .unwrap()
+            .retain(|v| v.name != "RUSTFS_ADMIN_LEGACY_ON_S3");
+        assert!(tenant.statefulset_needs_update(&current, pool).unwrap());
+    }
+
+    #[test]
+    fn tenant_management_listener_rejects_legacy_routes_and_preserves_browser_endpoints() {
+        let mut tenant = crate::tests::create_test_tenant(None, None);
+        let browser = [
+            ("RUSTFS_CONSOLE_S3_ENDPOINT", "https://objects.example.org"),
+            (
+                "RUSTFS_CONSOLE_STS_ENDPOINT",
+                "https://identity.example.org",
+            ),
+            ("RUSTFS_CORS_ALLOWED_ORIGINS", "https://console.example.org"),
+        ];
+        for (name, value) in browser
+            .into_iter()
+            .chain([("RUSTFS_ADMIN_LEGACY_ON_S3", "true")])
+        {
+            tenant.spec.env.push(corev1::EnvVar {
+                name: name.to_owned(),
+                value: Some(value.to_owned()),
+                ..Default::default()
+            });
+        }
+        let pool = &tenant.spec.pools[0];
+        for plan in [TlsPlan::disabled(), tls_plan("sha256:current")] {
+            let current = tenant.new_statefulset_with_tls_plan(pool, &plan).unwrap();
+            let container = super::first_container(current.spec.as_ref().unwrap()).unwrap();
+            let mut settings = container
+                .env
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|v| v.name == "RUSTFS_ADMIN_LEGACY_ON_S3");
+            let setting = settings.next().unwrap();
+            assert_eq!(setting.value.as_deref(), Some("false"));
+            assert!(setting.value_from.is_none());
+            assert!(settings.next().is_none());
+            for (key, value) in browser {
+                assert_eq!(env_value(container, key), Some(value));
+            }
+            assert!(
+                !tenant
+                    .statefulset_needs_update_with_tls_plan(&current, pool, &plan)
+                    .unwrap()
+            );
         }
     }
 

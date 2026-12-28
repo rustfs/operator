@@ -317,7 +317,7 @@ sts:
 
 ## 6. 创建 Tenant
 
-最小开发 Tenant 示例：
+本地开发请选用支持 Admin V5 且内嵌 Console 能读取 S3 和 STS 地址配置的 RustFS 镜像。部署前请替换示例镜像标签。以下三项 `spec.env` 适用于本节的两条本地端口转发命令。
 
 ```yaml
 apiVersion: rustfs.com/v1alpha1
@@ -327,6 +327,13 @@ metadata:
   namespace: default
 spec:
   image: rustfs/rustfs:1.0.0
+  env:
+    - name: RUSTFS_CONSOLE_S3_ENDPOINT
+      value: "http://127.0.0.1:9000"
+    - name: RUSTFS_CONSOLE_STS_ENDPOINT
+      value: "http://127.0.0.1:9000"
+    - name: RUSTFS_CORS_ALLOWED_ORIGINS
+      value: "http://127.0.0.1:9001"
   pools:
     - name: dev-pool
       servers: 1
@@ -356,7 +363,7 @@ kubectl wait --for=condition=ready pod \
 kubectl port-forward svc/dev-minimal-io 9000:9000
 ```
 
-访问 Tenant Console：
+保持上述端口转发运行，在另一个终端转发 Console 端口，然后用浏览器打开 `http://127.0.0.1:9001`。
 
 ```bash
 kubectl port-forward svc/dev-minimal-console 9001:9001
@@ -696,9 +703,14 @@ Operator 会自动管理以下环境变量：
 - `RUSTFS_ADDRESS`
 - `RUSTFS_CONSOLE_ADDRESS`
 - `RUSTFS_CONSOLE_ENABLE`
+- `RUSTFS_ADMIN_LEGACY_ON_S3` 固定为 `false`，在 `{tenant}-console:9001` 启用 Admin V5，`{tenant}-io:9000` 不开放管理路由。Operator 会忽略 `spec.env` 中的冲突设置。
 - `RUSTFS_KMS_*` 变量；请改用 `spec.encryption` 配置
 - 配置 `spec.oidc.extraCaCertSecretRef` 时的 `RUSTFS_EXTRA_CA_CERT`
 - 启用 TLS 时的 RustFS TLS 相关变量
+
+如果浏览器跨源访问数据服务，在 `spec.env` 中将 `RUSTFS_CONSOLE_S3_ENDPOINT` 和 `RUSTFS_CONSOLE_STS_ENDPOINT` 分别设为浏览器能访问的 S3 和 RustFS STS 地址。即使共用同一数据地址，也要同时填写两项。将 Tenant Console 的确切来源加入 `RUSTFS_CORS_ALLOWED_ORIGINS`，包括协议和非默认端口。Operator 不会根据 Service DNS 或监听地址推断外部网址。生产部署请使用 HTTPS，限制管理服务的访问范围，并让证书覆盖客户端使用的域名。启用 Tenant TLS 时，Operator 还会访问 `{tenant}-console.{namespace}.svc.{clusterDomain}`，证书也应覆盖该域名。
+
+如果同源代理已将 STS、S3 签名请求和预签名下载转发到数据端口，可以省略上述三项浏览器配置。请将内嵌 Console 和 Admin V5 转发到管理端口，并保留签名使用的主机名和路径。
 
 对于单 pool 的单节点单盘 Tenant，`RUSTFS_VOLUMES` 会渲染为本地数据路径，例如 `/data/rustfs0`。多 pool Tenant 和其他布局仍会通过 Tenant headless Service 渲染 peer DNS URL，并由 RustFS 在运行时校验。当 Kubernetes 集群 DNS 域不是 `cluster.local` 时，请设置 Helm chart 的 `clusterDomain`；自动生成的 TLS SAN 也会使用同一个域。
 

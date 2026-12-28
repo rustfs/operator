@@ -346,7 +346,7 @@ Notes:
 
 ## 6. Create a Tenant
 
-A minimal development Tenant:
+For local development, choose a RustFS image with Admin V5 and an embedded Console that reads the S3 and STS endpoint settings. Replace the example image tag before deployment. The three `spec.env` entries below assume the two local port forwards shown in this section.
 
 ```yaml
 apiVersion: rustfs.com/v1alpha1
@@ -356,6 +356,13 @@ metadata:
   namespace: default
 spec:
   image: rustfs/rustfs:1.0.0
+  env:
+    - name: RUSTFS_CONSOLE_S3_ENDPOINT
+      value: "http://127.0.0.1:9000"
+    - name: RUSTFS_CONSOLE_STS_ENDPOINT
+      value: "http://127.0.0.1:9000"
+    - name: RUSTFS_CORS_ALLOWED_ORIGINS
+      value: "http://127.0.0.1:9001"
   pools:
     - name: dev-pool
       servers: 1
@@ -385,7 +392,7 @@ Access the Tenant S3 API:
 kubectl port-forward svc/dev-minimal-io 9000:9000
 ```
 
-Access the Tenant Console:
+Keep that port forward running and start the Console port forward in a second terminal. Open `http://127.0.0.1:9001` in the browser.
 
 ```bash
 kubectl port-forward svc/dev-minimal-console 9001:9001
@@ -751,9 +758,14 @@ The operator reserves these environment variables and manages them automatically
 - `RUSTFS_ADDRESS`
 - `RUSTFS_CONSOLE_ADDRESS`
 - `RUSTFS_CONSOLE_ENABLE`
+- `RUSTFS_ADMIN_LEGACY_ON_S3` is fixed to `false` to enable Admin V5 on `{tenant}-console:9001` and keep management routes off `{tenant}-io:9000`. A conflicting `spec.env` entry is ignored.
 - `RUSTFS_KMS_*` variables; use `spec.encryption` instead.
 - `RUSTFS_EXTRA_CA_CERT` when `spec.oidc.extraCaCertSecretRef` is configured.
 - TLS-related RustFS variables when Tenant TLS is enabled.
+
+With separate browser origins, set `RUSTFS_CONSOLE_S3_ENDPOINT` and `RUSTFS_CONSOLE_STS_ENDPOINT` in `spec.env` to the browser-accessible S3 and RustFS STS URLs. Set both even when they share the same data endpoint. Include the exact Tenant Console origin, including scheme and any non-default port, in `RUSTFS_CORS_ALLOWED_ORIGINS`. The Operator does not infer external URLs from Service DNS or listener addresses. Use HTTPS outside local development, restrict access to the management Service and configure certificates for the names clients use, including `{tenant}-console.{namespace}.svc.{clusterDomain}` for Operator access with Tenant TLS.
+
+If a same-origin proxy already routes STS, signed S3 requests and presigned downloads to the data listener, the three browser settings can stay unset. Keep the embedded Console and Admin V5 on the management listener and preserve the signed host and path.
 
 For a single-pool single-node single-disk Tenant, `RUSTFS_VOLUMES` is rendered as the local data path, for example `/data/rustfs0`. Multi-pool tenants and other layouts render peer DNS URLs through the Tenant headless Service and are validated by RustFS at runtime. Set the Helm chart `clusterDomain` value when the Kubernetes cluster DNS domain is not `cluster.local`; the same domain is used for generated TLS SANs.
 
