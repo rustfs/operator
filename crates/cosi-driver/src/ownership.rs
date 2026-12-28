@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Crash-safe, atomic grant ownership (PendingCreate → Ready → Revoked).
+//! Crash-safe, atomic grant ownership (PendingCreate → Ready → Revoking → Revoked).
 //!
 //! Every `{backend_id, account_id}` claim is its own Kubernetes ConfigMap,
 //! created with `Api::create()` — a single atomic operation on the object's
@@ -47,7 +47,17 @@ const CAS_RETRIES: usize = 8;
 pub enum ClaimState {
     PendingCreate,
     Ready,
+    Revoking,
     Revoked,
+}
+
+/// The exact principal and direct policy revision granted to this account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Binding {
+    pub policy: String,
+    pub user_etag: String,
+    pub access_etag: String,
 }
 
 /// Atomic `{backend_id, account_id}` uniqueness claim. Its existence under
@@ -61,6 +71,8 @@ pub struct AccountClaim {
     pub access_key_hash: String,
     pub cred_secret_name: String,
     pub state: ClaimState,
+    #[serde(default)]
+    pub binding: Option<Binding>,
 }
 
 /// `grant_name -> account_id` pointer, enabling idempotent resume of a COSI
@@ -201,9 +213,10 @@ impl OwnershipStore {
 
     /// Replace `name`'s contents with `value`, retrying on resourceVersion
     /// conflicts. `name` must already exist.
-    async fn replace_object<T: Serialize>(
+    async fn replace_object<T: Serialize + DeserializeOwned + PartialEq>(
         &self,
         name: &str,
+        expected: &T,
         value: &T,
     ) -> Result<(), OwnershipError> {
         let raw = serde_json::to_string(value).map_err(|err| OwnershipError::InvalidProof {
@@ -214,6 +227,15 @@ impl OwnershipStore {
         for _ in 0..CAS_RETRIES {
             let mut cm = self.api.get(name).await.context(KubeSnafu)?;
             let mut data = cm.data.take().unwrap_or_default();
+            let current = data
+                .get(PROOF_KEY)
+                .and_then(|raw| serde_json::from_str::<T>(raw).ok());
+            if current.as_ref() == Some(value) {
+                return Ok(());
+            }
+            if current.as_ref() != Some(expected) {
+                return Err(OwnershipError::CasConflict { name: name.into() });
+            }
             data.insert(PROOF_KEY.to_string(), raw.clone());
             cm.data = Some(data);
             match self.api.replace(name, &PostParams::default(), &cm).await {
@@ -273,7 +295,7 @@ impl OwnershipStore {
                     grant: grant_name.to_string(),
                     detail: "grant record exists but account claim is missing".into(),
                 })?;
-            logic::check_resumable(account_id, backend_id, &claim)?;
+            logic::resolve_claim_conflict(grant_name, account_id, backend_id, &claim)?;
             return Ok((claim, false));
         }
 
@@ -285,6 +307,7 @@ impl OwnershipStore {
             access_key_hash: access_key_hash.to_string(),
             cred_secret_name: cred_secret_name.to_string(),
             state: ClaimState::PendingCreate,
+            binding: None,
         };
 
         let (claim, freshly_claimed) = if self.try_create(&claim_name, &fresh).await? {
@@ -334,56 +357,67 @@ impl OwnershipStore {
 
     pub async fn mark_ready(
         &self,
-        backend_id: &str,
-        grant_name: &str,
-        account_id: &str,
+        previous: &AccountClaim,
+        binding: Binding,
     ) -> Result<(), OwnershipError> {
-        let claim_name = account_claim_name(backend_id, account_id);
-        if let Some(mut claim) = self.get_account_claim(backend_id, account_id).await? {
-            if claim.state != ClaimState::Ready {
-                claim.state = ClaimState::Ready;
-                self.replace_object(&claim_name, &claim).await?;
-            }
-        } else {
+        let mut claim = previous.clone();
+        claim.state = ClaimState::Ready;
+        claim.binding = Some(binding);
+        self.replace_object(
+            &account_claim_name(&claim.backend_id, &claim.account_id),
+            previous,
+            &claim,
+        )
+        .await?;
+        let name = grant_record_name(&claim.grant_name);
+        let mut record = self
+            .get_grant_record(&claim.grant_name)
+            .await?
+            .ok_or_else(|| OwnershipError::InvalidProof {
+                grant: claim.grant_name.clone(),
+                detail: "missing grant record".into(),
+            })?;
+        if record.backend_id != claim.backend_id
+            || record.account_id != claim.account_id
+            || record.grant_name != claim.grant_name
+        {
             return Err(OwnershipError::InvalidProof {
-                grant: grant_name.to_string(),
-                detail: "missing account claim when promoting to Ready".into(),
+                grant: claim.grant_name,
+                detail: "mismatched grant record".into(),
             });
         }
-
-        let record_name = grant_record_name(grant_name);
-        if let Some(mut record) = self.get_grant_record(grant_name).await?
-            && record.state != ClaimState::Ready
-        {
+        if record.state != ClaimState::Ready {
+            let previous = record.clone();
             record.state = ClaimState::Ready;
-            self.replace_object(&record_name, &record).await?;
+            self.replace_object(&name, &previous, &record).await?;
         }
-        info!(grant = %grant_name, account = %account_id, "promoted grant ownership to Ready");
         Ok(())
     }
 
-    /// Tombstone the claim for `{backend_id, account_id}` if present. A
-    /// claim already in `Revoked` state is left untouched (idempotent no-op
-    /// for a delayed/duplicate revoke). Returns the grant_name that owned
-    /// the claim, if any.
-    pub async fn revoke(
+    /// Retire the key before the first IAM change. Only a confirmed removal
+    /// can advance this claim to the terminal Revoked state.
+    pub async fn advance_revocation(
         &self,
-        backend_id: &str,
-        account_id: &str,
-    ) -> Result<Option<String>, OwnershipError> {
-        let claim_name = account_claim_name(backend_id, account_id);
-        let Some(mut claim) = self.get_account_claim(backend_id, account_id).await? else {
-            return Ok(None);
+        claim: &AccountClaim,
+    ) -> Result<AccountClaim, OwnershipError> {
+        let mut next = claim.clone();
+        next.state = match claim.state {
+            ClaimState::Ready => ClaimState::Revoking,
+            ClaimState::Revoking => ClaimState::Revoked,
+            _ => {
+                return Err(OwnershipError::InvalidProof {
+                    grant: claim.grant_name.clone(),
+                    detail: "claim is not revocable".into(),
+                });
+            }
         };
-        if claim.state == ClaimState::Revoked {
-            return Ok(Some(claim.grant_name));
-        }
-
-        let grant_name = claim.grant_name.clone();
-        claim.state = ClaimState::Revoked;
-        self.replace_object(&claim_name, &claim).await?;
-        info!(grant = %grant_name, account = %account_id, "revoked (tombstoned) account claim");
-        Ok(Some(grant_name))
+        self.replace_object(
+            &account_claim_name(&claim.backend_id, &claim.account_id),
+            claim,
+            &next,
+        )
+        .await?;
+        Ok(next)
     }
 }
 
@@ -417,7 +451,7 @@ pub mod logic {
         backend_id: &str,
         claim: &AccountClaim,
     ) -> Result<(), OwnershipError> {
-        if claim.state == ClaimState::Revoked {
+        if matches!(claim.state, ClaimState::Revoking | ClaimState::Revoked) {
             return Err(OwnershipError::AccountRetired {
                 account_id: account_id.to_string(),
                 backend_id: backend_id.to_string(),
@@ -444,13 +478,13 @@ pub mod logic {
                 requester: grant_name.to_string(),
             });
         }
-        if existing.state == ClaimState::Revoked {
-            return Err(OwnershipError::AccountRetired {
-                account_id: account_id.to_string(),
-                backend_id: backend_id.to_string(),
+        if existing.account_id != account_id || existing.backend_id != backend_id {
+            return Err(OwnershipError::InvalidProof {
+                grant: grant_name.into(),
+                detail: "account or backend mismatch".into(),
             });
         }
-        Ok(())
+        check_resumable(account_id, backend_id, existing)
     }
 }
 
@@ -466,6 +500,7 @@ mod tests {
             access_key_hash: "h".into(),
             cred_secret_name: "cosi-cred-ba-1".into(),
             state,
+            binding: None,
         }
     }
 
@@ -528,6 +563,7 @@ mod tests {
             access_key_hash: "abc".into(),
             cred_secret_name: "cosi-cred-ba-1".into(),
             state: ClaimState::PendingCreate,
+            binding: None,
         };
         let raw = serde_json::to_string(&claim).unwrap();
         let back: AccountClaim = serde_json::from_str(&raw).unwrap();

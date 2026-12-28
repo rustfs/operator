@@ -425,7 +425,11 @@ async fn reconcile_pool_operation(
         // before submission has no binding and must not suppress the first POST.
         status.phase = Some(PoolDecommissionPhase::Pending);
         if let Err(error) = result {
-            let attempted = if error.is_transient() {
+            // Admission refusals did not start a run. Recheck the pool on the
+            // next reconcile before issuing another conditional request.
+            let refused = matches!(&error, RustfsClientError::UnexpectedStatus {status, ..}
+                if matches!(*status, reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::TOO_EARLY));
+            let attempted = if error.is_transient() && !refused {
                 Some(&status)
             } else {
                 None
@@ -1553,11 +1557,17 @@ mod tests {
         let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let reply = Arc::new(Mutex::new(None));
         let response = Arc::clone(&reply);
+        let reject = Arc::new(Mutex::new(None::<StatusCode>));
+        let admission = Arc::clone(&reject);
         let app = axum::Router::new().fallback(move |method: Method, uri: http::Uri| {
             tx.send(uri.to_string()).unwrap();
             let response = response.lock().unwrap().clone();
+            let admission = Arc::clone(&admission);
             async move {
                 if method == Method::POST {
+                    if let Some(status) = admission.lock().unwrap().take() {
+                        return status.into_response();
+                    }
                     if uri.path().ends_with(":cancel") {
                         // The server received cancel, but its acknowledgement never arrived.
                         return std::future::pending().await;
@@ -1585,7 +1595,25 @@ mod tests {
 
         let mut pool = json!({"poolIndex":1,"name":"pools/one","state":"CONFIGURED","endpointSetHash":endpoint_set_hash("pool-a")});
         *reply.lock().unwrap() = Some(pool.clone());
-        let submitted = run(&start, unavailable.decommission.as_ref()).await;
+        *reject.lock().unwrap() = Some(StatusCode::TOO_MANY_REQUESTS);
+        let limited = run(&start, unavailable.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert!(
+            requests
+                .try_recv()
+                .unwrap()
+                .starts_with("/rustfs/admin/v5/decommissions?requestId=")
+        );
+        assert!(requests.try_recv().is_err());
+        assert!(
+            limited
+                .decommission
+                .as_ref()
+                .unwrap()
+                .rustfs_pool_id
+                .is_none()
+        );
+        let submitted = run(&start, limited.decommission.as_ref()).await;
         assert_eq!(requests.try_recv().unwrap(), status);
         assert!(
             requests
@@ -1616,7 +1644,23 @@ mod tests {
         );
         let mut cancel = start_request_with_id("pool-a", "cancel-1");
         cancel.action = DecommissionAction::Cancel;
-        let timeout = run(&cancel, running.decommission.as_ref()).await;
+        *reject.lock().unwrap() = Some(StatusCode::TOO_EARLY);
+        let early = run(&cancel, running.decommission.as_ref()).await;
+        assert_eq!(requests.try_recv().unwrap(), status);
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            "/rustfs/admin/v5/decommissions/current:cancel"
+        );
+        assert!(requests.try_recv().is_err());
+        assert!(
+            early
+                .decommission
+                .as_ref()
+                .unwrap()
+                .rustfs_pool_id
+                .is_none()
+        );
+        let timeout = run(&cancel, early.decommission.as_ref()).await;
         assert_eq!(requests.try_recv().unwrap(), status);
         assert_eq!(
             requests.try_recv().unwrap(),

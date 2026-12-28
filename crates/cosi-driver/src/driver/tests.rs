@@ -113,8 +113,8 @@ async fn listener_fixture(management: bool) -> (String, Calls, tokio::task::Join
     let host = listener.local_addr().unwrap().to_string();
     let expected_host = host.clone();
     let (sender, receiver) = mpsc::unbounded_channel();
-    let users = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
-    let router = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+    let users = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+    let router = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body:axum::body::Bytes| {
         let users=users.clone();
         let sender = sender.clone();
         let expected_host = expected_host.clone();
@@ -136,14 +136,31 @@ async fn listener_fixture(management: bool) -> (String, Calls, tokio::task::Join
             if !management {assert!(!path.starts_with("/rustfs/admin/"));return (StatusCode::OK,axum::Json(json!({}))); }
             let mut users=users.lock().unwrap();
             let (status,body)=if path=="/rustfs/admin/v5/users"{
-                let id=uri.query().unwrap().split("userId=").nth(1).unwrap();
-                assert!(users.insert(id.to_string()));
-                (StatusCode::OK,json!({"name":format!("users/{id}"),"accessKey":id}))
+                let id=uri.query().unwrap().split('&').find_map(|v|v.strip_prefix("userId=")).unwrap();
+                let user=json!({"name":format!("users/{id}"),"accessKey":id,"policies":[],"policyStatus":{"state":"AVAILABLE"},"groupNames":[],"groupStatus":{"state":"AVAILABLE"},"keyStatus":{"state":"AVAILABLE"},"serviceAccountCount":"0","etag":"user-rev","accessEtag":"initial"});
+                assert!(users.insert(id.to_string(),user.clone()).is_none());
+                (StatusCode::OK,user)
             }else if let Some(id)=path.strip_prefix("/rustfs/admin/v5/users/"){
                 let id=id.trim_end_matches(":setAccess");
-                if !users.contains(id){ (StatusCode::NOT_FOUND,json!({"error":{"status":"NOT_FOUND"}})) }
-                else if method==Method::DELETE {users.remove(id);(StatusCode::OK,json!({}))}
-                else {(StatusCode::OK,json!({"name":format!("users/{id}"),"accessKey":id,"policies":[],"policyStatus":{"state":"AVAILABLE"},"etag":"rev","accessEtag":"rev"}))}
+                if let Some(user)=users.get_mut(id) {
+                    if method==Method::DELETE {
+                        assert!(uri.query().unwrap().contains("etag=user-rev"));
+                        assert_eq!(user["policies"],json!([]));
+                        users.remove(id);
+                        (StatusCode::OK,json!({}))
+                    }else {
+                        if method==Method::POST {
+                            assert!(path.ends_with(":setAccess"));
+                            let change:Value=serde_json::from_slice(&body).unwrap();
+                            assert_eq!(change["etag"],user["accessEtag"]);
+                            let detach=change["policies"]==json!([]);
+                            if detach {assert_eq!(user["policies"],json!([format!("policies/cosi-pol-{id}")]));}
+                            user["policies"]=change["policies"].clone();
+                            user["accessEtag"]=if detach {json!("detached")}else{json!("bound")};
+                        }
+                        (StatusCode::OK,user.clone())
+                    }
+                }else{(StatusCode::NOT_FOUND,json!({"error":{"code":404,"status":"NOT_FOUND","details":[{"domain":"admin.rustfs.com","reason":"NOT_FOUND"}]}}))}
             }else if path=="/rustfs/admin/v5/policies"{
                 let id=uri.query().unwrap().split('&').find_map(|p|p.strip_prefix("policyId=")).unwrap();
                 (StatusCode::OK,json!({"name":format!("policies/{id}")}))
@@ -243,6 +260,15 @@ async fn routes_cosi_operations_after_management_cutover() {
             revoke_access_context: HashMap::new(),
         })
     };
+    let mut unclaimed = revoke("cosi-bucket").into_inner();
+    unclaimed.account_id = "not-owned".into();
+    unclaimed.revoke_access_context = params.clone();
+    assert!(
+        split
+            .driver_revoke_bucket_access(Request::new(unclaimed))
+            .await
+            .is_err()
+    );
     let wrong_bucket = split
         .driver_revoke_bucket_access(revoke("different-bucket"))
         .await
@@ -287,16 +313,21 @@ async fn routes_cosi_operations_after_management_cutover() {
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/users/ba-legacy:setAccess"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-legacy"),
             (Method::POST, "/rustfs/admin/v5/policies"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
-            (Method::POST, "/rustfs/admin/v5/users/ba-legacy:setAccess"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::POST, "/rustfs/admin/v5/users"),
             (Method::GET, "/rustfs/admin/v5/policies/cosi-pol-ba-new"),
             (Method::POST, "/rustfs/admin/v5/policies"),
             (Method::GET, "/rustfs/admin/v5/users/ba-new"),
             (Method::POST, "/rustfs/admin/v5/users/ba-new:setAccess"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-new"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
+            (Method::POST, "/rustfs/admin/v5/users/ba-legacy:setAccess"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::DELETE, "/rustfs/admin/v5/users/ba-legacy"),
             (Method::GET, "/rustfs/admin/v5/users/ba-legacy"),
@@ -320,4 +351,75 @@ async fn routes_cosi_operations_after_management_cutover() {
         &[(Method::PUT, "/cosi-management-offline")],
     );
     data_task.abort();
+}
+
+#[tokio::test]
+async fn revoke_rejects_changed_grants_hidden_sections_and_unconfirmed_deletes() {
+    use rustfs_admin::RustfsAdminClient;
+    use std::collections::VecDeque;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let client = RustfsAdminClient::new_with_base_url(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "fixture-access",
+        "fixture-secret",
+    );
+    let queue = Arc::new(Mutex::new(VecDeque::<(Method, StatusCode, Value)>::new()));
+    let data = queue.clone();
+    let router = Router::new().fallback(move |method: Method| {
+        let (expected, status, reply) = data.lock().unwrap().pop_front().unwrap();
+        assert_eq!(method, expected);
+        async move { (status, axum::Json(reply)) }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let revoke = || client.revoke_grant("alice", "grant", "principal", "access");
+    let original = json!({"name":"users/alice","accessKey":"alice","etag":"principal","accessEtag":"access","policies":["policies/grant"],"policyStatus":{"state":"AVAILABLE"},"groupStatus":{"state":"AVAILABLE"},"groupNames":[],"keyStatus":{"state":"AVAILABLE"},"serviceAccountCount":"0"});
+    for (field, value) in [
+        ("etag", json!("replacement")),
+        ("accessEtag", json!("stale")),
+        ("policies", json!(["policies/grant", "policies/other"])),
+        ("groupNames", json!(["groups/new"])),
+        ("serviceAccountCount", json!("1")),
+        ("policyStatus", json!({"state":"PERMISSION_DENIED"})),
+        ("keyStatus", json!({"state":"UNAVAILABLE"})),
+    ] {
+        let mut response = original.clone();
+        response[field] = value;
+        queue
+            .lock()
+            .unwrap()
+            .push_back((Method::GET, StatusCode::OK, response));
+        assert!(revoke().await.is_err(), "{field}");
+        assert!(queue.lock().unwrap().is_empty());
+    }
+    queue
+        .lock()
+        .unwrap()
+        .push_back((Method::GET, StatusCode::NOT_FOUND, json!({})));
+    assert!(revoke().await.is_err());
+    let mut detached = original.clone();
+    detached["policies"] = json!([]);
+    detached["accessEtag"] = json!("detached");
+    for (status, reply) in [
+        (StatusCode::OK, json!({"unexpected":true})),
+        (StatusCode::ACCEPTED, json!({})),
+        (StatusCode::NOT_FOUND, json!({})),
+    ] {
+        queue.lock().unwrap().extend([
+            (Method::GET, StatusCode::OK, detached.clone()),
+            (Method::DELETE, status, reply),
+        ]);
+        assert!(revoke().await.is_err());
+        assert!(queue.lock().unwrap().is_empty());
+    }
+    queue.lock().unwrap().extend([
+        (Method::GET, StatusCode::OK, original.clone()),
+        (Method::POST, StatusCode::OK, detached),
+        (Method::GET, StatusCode::OK, original),
+    ]);
+    assert!(revoke().await.is_err());
+    assert!(queue.lock().unwrap().is_empty());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }

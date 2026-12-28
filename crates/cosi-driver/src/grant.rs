@@ -24,7 +24,7 @@ use tracing::info;
 use crate::credentials::{
     CredentialStoreError, access_key_hash, credential_secret_name, load_or_create_credentials,
 };
-use crate::ownership::{OwnershipError, OwnershipStore};
+use crate::ownership::{Binding, ClaimState, OwnershipError, OwnershipStore};
 use crate::parameters::{self, BackendParameters, bucket_policy_document_for, grant_policy_name};
 
 #[derive(Debug, Snafu)]
@@ -229,7 +229,20 @@ pub async fn grant_bucket_access(
         .claim_account(&backend_id, grant_name, &access_key, &ak_hash, &cred_name)
         .await?;
 
-    let user_info = client.get_user_info(&access_key).await.map_err(admin_err)?;
+    let user_info = client.grant_user(&access_key).await.map_err(admin_err)?;
+    let (policy, _) = resolve_policy_name(params, grant_name);
+    if let Some(binding) = claim.binding.as_ref()
+        && (binding.policy != policy
+            || !user_info.as_ref().is_some_and(|user| {
+                user.etag.as_ref() == Some(&binding.user_etag)
+                    && user.access_etag.as_ref() == Some(&binding.access_etag)
+                    && user.policy_names == [policy.as_str()]
+            }))
+    {
+        return Err(admin_err(
+            rustfs_admin::RustfsClientError::ParseResponseFailed,
+        ));
+    }
     if freshly_claimed && user_info.is_some() {
         // Nobody (including this driver, on a previous attempt) had ever
         // claimed this account before now, yet RustFS already has a user
@@ -278,8 +291,24 @@ pub async fn grant_bucket_access(
     )
     .await?;
 
+    let invalid = || admin_err(rustfs_admin::RustfsClientError::ParseResponseFailed);
+    let user = client
+        .grant_user(&claim.account_id)
+        .await
+        .map_err(admin_err)?
+        .ok_or_else(invalid)?;
+    if user.policy_names != [policy.as_str()] {
+        return Err(invalid());
+    }
     store
-        .mark_ready(&backend_id, grant_name, &claim.account_id)
+        .mark_ready(
+            &claim,
+            Binding {
+                policy,
+                user_etag: user.etag.ok_or_else(invalid)?,
+                access_etag: user.access_etag.ok_or_else(invalid)?,
+            },
+        )
         .await?;
 
     Ok(GrantResult {
@@ -304,9 +333,61 @@ pub async fn revoke_bucket_access(
     let backend_id = parameters::backend_id(params);
     let store = OwnershipStore::new(kube.clone(), namespace);
 
-    store.revoke(&backend_id, account_id).await?;
-
-    client.remove_user(account_id).await.map_err(admin_err)?;
+    let invalid = || OwnershipError::InvalidProof {
+        grant: account_id.into(),
+        detail: "no matching COSI grant and policy binding".into(),
+    };
+    let claim = store
+        .get_account_claim(&backend_id, account_id)
+        .await?
+        .ok_or_else(invalid)?;
+    let record = store
+        .get_grant_record(&claim.grant_name)
+        .await?
+        .ok_or_else(invalid)?;
+    if claim.backend_id != backend_id
+        || claim.account_id != account_id
+        || claim.access_key_hash != access_key_hash(account_id)
+        || record.backend_id != backend_id
+        || record.account_id != account_id
+        || record.grant_name != claim.grant_name
+        || record.state != ClaimState::Ready
+        || record.cred_secret_name != claim.cred_secret_name
+    {
+        return Err(invalid().into());
+    }
+    if claim.state == ClaimState::Revoked {
+        return Ok(());
+    }
+    let binding = claim.binding.clone().ok_or_else(invalid)?;
+    let claim = match claim.state {
+        ClaimState::Ready => {
+            let user = client
+                .grant_user(account_id)
+                .await
+                .map_err(admin_err)?
+                .ok_or_else(invalid)?;
+            if user.policy_names != [binding.policy.as_str()]
+                || user.etag.as_ref() != Some(&binding.user_etag)
+                || user.access_etag.as_ref() != Some(&binding.access_etag)
+            {
+                return Err(invalid().into());
+            }
+            store.advance_revocation(&claim).await?
+        }
+        ClaimState::Revoking => claim,
+        _ => return Err(invalid().into()),
+    };
+    client
+        .revoke_grant(
+            account_id,
+            &binding.policy,
+            &binding.user_etag,
+            &binding.access_etag,
+        )
+        .await
+        .map_err(admin_err)?;
+    store.advance_revocation(&claim).await?;
     Ok(())
 }
 
