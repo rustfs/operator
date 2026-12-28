@@ -33,6 +33,7 @@ rcgen = "0.13"
 x509-parser = "0.18.1"
 time = "0.3.44"
 sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
 hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"

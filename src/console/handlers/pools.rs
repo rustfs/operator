@@ -1408,6 +1408,7 @@ mod tests {
             workload_state: Some(PoolState::NotCreated),
             decommission: Some(
                 crate::types::v1alpha1::status::pool::PoolDecommissionStatus {
+                    binding: None,
                     cleanup: Some(PoolDecommissionCleanupStatus {
                         state: PoolDecommissionCleanupState::PvcRetained,
                         stateful_set_deleted_at: Some("2026-05-20T00:00:00Z".to_string()),
@@ -1420,6 +1421,7 @@ mod tests {
                     started_at: None,
                     last_poll_time: None,
                     completed_at: None,
+                    completed_etag: None,
                     progress: None,
                     last_error: None,
                 },

@@ -3946,6 +3946,39 @@ spec:
                       description: Decommission progress and cleanup status for this pool.
                       nullable: true
                       properties:
+                        binding:
+                          description: Immutable V5 request and resource identities persisted before each mutation.
+                          nullable: true
+                          properties:
+                            action:
+                              enum:
+                              - Start
+                              - Cancel
+                              type: string
+                            callerHash:
+                              type: string
+                            controlEtag:
+                              nullable: true
+                              type: string
+                            poolName:
+                              type: string
+                            runName:
+                              nullable: true
+                              type: string
+                            snapshotEtag:
+                              type: string
+                            statefulSetUid:
+                              nullable: true
+                              type: string
+                            wireRequestId:
+                              type: string
+                          required:
+                          - action
+                          - callerHash
+                          - poolName
+                          - snapshotEtag
+                          - wireRequestId
+                          type: object
                         cleanup:
                           nullable: true
                           properties:
@@ -3965,6 +3998,9 @@ spec:
                           - state
                           type: object
                         completedAt:
+                          nullable: true
+                          type: string
+                        completedEtag:
                           nullable: true
                           type: string
                         endpointSetHash:

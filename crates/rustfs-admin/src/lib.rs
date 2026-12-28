@@ -584,13 +584,46 @@ impl RustfsAdminClient {
     /// # Errors
     /// Returns an error if the URL is not an HTTP(S) origin or the TLS material is invalid.
     pub fn with_management_endpoint(
-        mut self,
+        self,
         base_url: impl AsRef<str>,
         ca_pem: Option<&[u8]>,
         client_cert_and_key: Option<(&[u8], &[u8])>,
     ) -> Result<Self, RustfsClientError> {
-        let origin = url::Url::parse(base_url.as_ref())
-            .map_err(|_| RustfsClientError::RequestBuildFailed)?;
+        self.management_endpoint(
+            base_url.as_ref(),
+            ca_pem,
+            client_cert_and_key,
+            HttpClient::builder(),
+        )
+    }
+
+    /// Connect to a specific pool Pod without forwarding through an HTTP proxy.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid origin or TLS configuration.
+    pub fn with_direct_management_endpoint(
+        self,
+        base_url: impl AsRef<str>,
+        ca_pem: Option<&[u8]>,
+        client_cert_and_key: Option<(&[u8], &[u8])>,
+    ) -> Result<Self, RustfsClientError> {
+        self.management_endpoint(
+            base_url.as_ref(),
+            ca_pem,
+            client_cert_and_key,
+            HttpClient::builder().no_proxy(),
+        )
+    }
+
+    fn management_endpoint(
+        mut self,
+        base_url: &str,
+        ca_pem: Option<&[u8]>,
+        client_cert_and_key: Option<(&[u8], &[u8])>,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, RustfsClientError> {
+        let origin =
+            url::Url::parse(base_url).map_err(|_| RustfsClientError::RequestBuildFailed)?;
         if !matches!(origin.scheme(), "http" | "https")
             || origin.host().is_none()
             || origin.path() != "/"
@@ -602,7 +635,7 @@ impl RustfsAdminClient {
             return Err(RustfsClientError::RequestBuildFailed);
         }
         let http_client = Self::build_http_client(
-            HttpClient::builder().redirect(reqwest::redirect::Policy::none()),
+            builder.redirect(reqwest::redirect::Policy::none()),
             ca_pem,
             client_cert_and_key,
         )?;

@@ -501,11 +501,23 @@ mod tests {
             client.assume_role(None, 900).await.unwrap().access_key_id,
             "fixture"
         );
-        let list = client.list_pools().await.unwrap();
-        let status = client.pool_status(&list[0]).await.unwrap();
+        let build_pool_client = || {
+            build_client()
+                .with_direct_management_endpoint(format!("http://{management_host}"), None, None)
+                .unwrap()
+        };
+        let pool_client = build_pool_client();
+        let list = pool_client.list_pools().await.unwrap();
+        let status = pool_client.pool_status(&list[0]).await.unwrap();
         assert_eq!(status.id, 1);
-        client.start_pool_decommission(&status).await.unwrap();
-        client.cancel_pool_decommission(&status).await.unwrap();
+        pool_client
+            .start_pool_decommission(&status, uuid::Uuid::new_v4())
+            .await
+            .unwrap();
+        pool_client
+            .cancel_pool_decommission(&status, uuid::Uuid::new_v4())
+            .await
+            .unwrap();
         assert_eq!(
             client
                 .get_user_info("alice")
@@ -565,11 +577,12 @@ mod tests {
         }
         management.abort();
         assert!(management.await.unwrap_err().is_cancelled());
-        let client = build_client();
-        assert!(matches!(
-            client.list_pools().await,
-            Err(RustfsClientError::RequestFailed)
-        ));
+        for unavailable in [build_client(), build_pool_client()] {
+            assert!(matches!(
+                unavailable.list_pools().await,
+                Err(RustfsClientError::RequestFailed)
+            ));
+        }
         assert!(client.bucket_exists("photos").await.unwrap());
         let (method, uri, _) = data_rx.try_recv().unwrap();
         assert_eq!((method, uri.as_str()), (Method::HEAD, "/photos"));

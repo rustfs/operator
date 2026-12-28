@@ -1917,6 +1917,7 @@ dependencies = [
  "url",
  "utoipa",
  "utoipa-swagger-ui",
+ "uuid",
  "x509-parser",
 ]
 

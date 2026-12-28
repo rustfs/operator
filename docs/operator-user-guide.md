@@ -1259,6 +1259,12 @@ spec:
         reason: "capacity migrated to pool-new"
 ```
 
+Apply the updated Tenant CRD before upgrading the controller. Decommission requests use the target pool's ordinal-zero Pod through the headless service on management port 9001. Allow this traffic and ensure the tenant certificate covers the Pod DNS name when TLS is enabled.
+
+Keep the same `requestId` for retries. The controller persists the V5 request ID and pool revision in `status.pools[].decommission.binding` before submitting a change. Wait for `binding.runName` before requesting cancellation. A missing binding on a previously submitted operation, a changed pool or caller identity, or an unconfirmed run blocks automatic recovery. Check RustFS and the recorded status before issuing a new request. Never edit the binding to force cleanup.
+
+Before deleting a StatefulSet the controller checks the completed run and its ETag again, then requires the recorded StatefulSet UID and a fresh Kubernetes resource version. PVCs are retained. A rejected request needs operator review before a new request ID is issued.
+
 Use pool lifecycle operations carefully. Keep a backup and verify RustFS-level decommission behavior before removing capacity.
 
 ## 8. Operator Console
